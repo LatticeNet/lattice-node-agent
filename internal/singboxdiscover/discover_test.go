@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -92,6 +93,35 @@ func TestDiscoverListFailureReportsErrorStatus(t *testing.T) {
 	}
 	if !strings.Contains(inv.Error, "command not found") {
 		t.Fatalf("error not surfaced: %q", inv.Error)
+	}
+}
+
+func TestDiscoverAbsentBinaryReportsAbsentWithoutError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "exec.ErrNotFound", err: &exec.Error{Name: "sb", Err: exec.ErrNotFound}},
+		{name: "os.ErrNotExist", err: &os.PathError{Op: "fork/exec", Path: "/usr/local/bin/sb", Err: os.ErrNotExist}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := Source{
+				runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					if args[len(args)-1] == "list" {
+						return nil, tc.err
+					}
+					return []byte(`{}`), nil
+				},
+				runtimeFiles: func() []string { return nil },
+			}
+			inv, err := Discover(context.Background(), src, "node-mgmt")
+			if err != nil {
+				t.Fatalf("absent binary must return nil error, got %v", err)
+			}
+			if inv.Status != "absent" || inv.Error != "" || inv.Nodes == nil || len(inv.Nodes) != 0 {
+				t.Fatalf("expected status=absent with empty node slice, got %+v", inv)
+			}
+		})
 	}
 }
 

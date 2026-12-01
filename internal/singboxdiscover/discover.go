@@ -132,6 +132,11 @@ func Discover(ctx context.Context, source Source, nodeID string) (model.SingBoxI
 		if fallback, fallbackErr := discoverRuntimeConfig(source, nodeID, at); fallbackErr == nil {
 			return fallback, nil
 		}
+		if isBinaryAbsent(err) {
+			inv.Status = "absent"
+			inv.Error = ""
+			return inv, nil
+		}
 		inv.Status = "error"
 		inv.Error = boundedErr(err)
 		return inv, err
@@ -1653,6 +1658,10 @@ func runBoundedCommand(ctx context.Context, name string, args ...string) ([]byte
 		return nil, fmt.Errorf("sb output exceeds %d bytes", maxOutputBytes)
 	}
 	return stdout.Bytes(), nil
+}
+
+func isBinaryAbsent(err error) bool {
+	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)
 }
 
 func now(fn func() time.Time) time.Time {

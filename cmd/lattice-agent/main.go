@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-node-agent/internal/beacon"
+	"github.com/LatticeNet/lattice-node-agent/internal/collect"
 	"github.com/LatticeNet/lattice-node-agent/internal/guardreality"
 	"github.com/LatticeNet/lattice-node-agent/internal/hostfacts"
 	"github.com/LatticeNet/lattice-node-agent/internal/ipdiscover"
@@ -246,6 +247,8 @@ func main() {
 	var printVersion bool
 	var printCompat bool
 	var printGuardManagedSHA bool
+	var printFacts bool
+	var disableCollectors string
 	var applyLinechain bool
 	var witnessConfig string
 	var witnessCheck bool
@@ -322,6 +325,8 @@ func main() {
 	flag.StringVar(&witnessConfig, "witness", "", "run as the control-plane witness with this config file (its own process and unit; needs no node token)")
 	flag.BoolVar(&witnessCheck, "witness-check", false, "with -witness: validate the config and the device key file, print a summary without the key, and exit")
 	flag.BoolVar(&printGuardManagedSHA, "guard-managed-sha", false, "print the canonical SHA-256 of the managed lattice_guard nft table and exit")
+	flag.BoolVar(&printFacts, "print-facts", false, "run the read-only host fact collectors once, print JSON batches to stdout, and exit")
+	flag.StringVar(&disableCollectors, "disable-collectors", os.Getenv("LATTICE_DISABLE_COLLECTORS"), "comma-separated collector names to disable (node veto; e.g. sockmem,kernelnet)")
 	flag.Parse()
 	if printVersion {
 		fmt.Println(version)
@@ -336,6 +341,38 @@ func main() {
 	if printGuardManagedSHA {
 		if err := writeGuardManagedSHA(context.Background(), os.Stdout, guardreality.CollectManagedTableSHA); err != nil {
 			log.Fatalf("guard managed SHA collection failed: %v", err)
+		}
+		return
+	}
+	if printFacts {
+		nodeID := cfg.NodeID
+		if nodeID == "" {
+			if host, err := os.Hostname(); err == nil && host != "" {
+				nodeID = host
+			} else {
+				nodeID = "local"
+			}
+		}
+		var disabled []string
+		for _, part := range strings.Split(disableCollectors, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				disabled = append(disabled, s)
+			}
+		}
+		sched := collect.NewScheduler(collect.SchedulerOptions{
+			NodeID:   nodeID,
+			Runner:   collect.Runner(guardreality.RunBoundedCommand),
+			Disabled: disabled,
+			Collectors: []collect.Collector{
+				collect.KernelNetCollector{},
+				collect.SockMemCollector{},
+			},
+		})
+		results := sched.Tick(context.Background(), false)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(results); err != nil {
+			log.Fatalf("print-facts encode failed: %v", err)
 		}
 		return
 	}
