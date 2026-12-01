@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-node-agent/internal/beacon"
+	"github.com/LatticeNet/lattice-node-agent/internal/collect"
 	"github.com/LatticeNet/lattice-node-agent/internal/guardreality"
 	"github.com/LatticeNet/lattice-node-agent/internal/hostfacts"
 	"github.com/LatticeNet/lattice-node-agent/internal/ipdiscover"
@@ -201,6 +202,9 @@ type agentConfig struct {
 	SingBoxDiscover           bool
 	SingBoxBin                string
 	SingBoxMeta               string
+	ReportFacts               bool
+	DisableCollectors         string
+	CertTargets               string
 	LogStateDir               string
 	LogPathAllow              string // the node's own log allowlist beyond /var/log/; the server cannot widen it
 	TaskOutboxDir             string
@@ -246,6 +250,7 @@ func main() {
 	var printVersion bool
 	var printCompat bool
 	var printGuardManagedSHA bool
+	var printFacts bool
 	var applyLinechain bool
 	var witnessConfig string
 	var witnessCheck bool
@@ -322,6 +327,10 @@ func main() {
 	flag.StringVar(&witnessConfig, "witness", "", "run as the control-plane witness with this config file (its own process and unit; needs no node token)")
 	flag.BoolVar(&witnessCheck, "witness-check", false, "with -witness: validate the config and the device key file, print a summary without the key, and exit")
 	flag.BoolVar(&printGuardManagedSHA, "guard-managed-sha", false, "print the canonical SHA-256 of the managed lattice_guard nft table and exit")
+	flag.BoolVar(&printFacts, "print-facts", false, "run the read-only host fact collectors once, print JSON batches to stdout, and exit")
+	flag.BoolVar(&cfg.ReportFacts, "report-facts", env("LATTICE_REPORT_FACTS", "0") == "1", "enable low-intrusion host fact collectors posting to /api/agent/facts (Design 34; opt-in)")
+	flag.StringVar(&cfg.DisableCollectors, "disable-collectors", os.Getenv("LATTICE_DISABLE_COLLECTORS"), "comma-separated collector names to disable (node veto; e.g. docker,sockmem,kernelnet,services,certs)")
+	flag.StringVar(&cfg.CertTargets, "cert-targets", os.Getenv("LATTICE_CERT_TARGETS"), "comma-separated local TLS endpoints to inspect for cert expiry (host:port@sni)")
 	flag.Parse()
 	if printVersion {
 		fmt.Println(version)
@@ -336,6 +345,24 @@ func main() {
 	if printGuardManagedSHA {
 		if err := writeGuardManagedSHA(context.Background(), os.Stdout, guardreality.CollectManagedTableSHA); err != nil {
 			log.Fatalf("guard managed SHA collection failed: %v", err)
+		}
+		return
+	}
+	if printFacts {
+		nodeID := cfg.NodeID
+		if nodeID == "" {
+			if host, err := os.Hostname(); err == nil && host != "" {
+				nodeID = host
+			} else {
+				nodeID = "local"
+			}
+		}
+		sched := buildFactScheduler(nodeID, cfg.DisableCollectors, cfg.CertTargets)
+		results := sched.Tick(context.Background(), false)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(results); err != nil {
+			log.Fatalf("print-facts encode failed: %v", err)
 		}
 		return
 	}
@@ -557,6 +584,10 @@ func main() {
 	beat.start(context.Background())
 	logTailers := newLogTailManager(cfg)
 	statsDiscovery := newSingBoxStatsDiscovery()
+	var factSched *collect.Scheduler
+	if cfg.ReportFacts {
+		factSched = buildFactScheduler(cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets)
+	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 	// From here on SIGTERM (systemd stop) and Ctrl-C end the loop in order, so
@@ -675,6 +706,11 @@ func main() {
 			}
 			return err
 		})
+		if factSched != nil {
+			factCtx, cancelFacts := context.WithTimeout(context.Background(), factReportTimeout)
+			_ = reportHostFacts(factCtx, cfg, factSched)
+			cancelFacts()
+		}
 		health.cycleEnd()
 		if !wait() {
 			break
