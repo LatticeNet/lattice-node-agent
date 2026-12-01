@@ -13,25 +13,71 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
 )
 
+// Server-identical graph identifier/label regexes (lattice-server/internal/graph/store.go)
+// so collector tests catch any malformed ID before it hits production.
+var (
+	testGraphIdentRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,191}$`)
+	testGraphKindRe     = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
+	testGraphLabelKeyRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+)
+
+func assertValidGraphBatch(t *testing.T, batch model.FactBatch) {
+	t.Helper()
+	for _, e := range batch.Entities {
+		if !testGraphIdentRe.MatchString(e.ID) {
+			t.Fatalf("entity ID %q violates server identRe", e.ID)
+		}
+		if !testGraphKindRe.MatchString(e.Kind) {
+			t.Fatalf("entity kind %q violates server kindRe", e.Kind)
+		}
+		if len(e.Name) > 192 {
+			t.Fatalf("entity %q name exceeds 192 bytes", e.ID)
+		}
+		for k, v := range e.Labels {
+			if !testGraphLabelKeyRe.MatchString(k) || len(v) > 256 {
+				t.Fatalf("entity %q label %q=%q invalid", e.ID, k, v)
+			}
+		}
+	}
+	for _, ed := range batch.Edges {
+		if !testGraphIdentRe.MatchString(ed.From) || !testGraphIdentRe.MatchString(ed.To) {
+			t.Fatalf("edge %+v has invalid endpoint ID", ed)
+		}
+		for k, v := range ed.Attrs {
+			if !testGraphLabelKeyRe.MatchString(k) || len(v) > 256 {
+				t.Fatalf("edge %+v attr %q=%q invalid", ed, k, v)
+			}
+		}
+	}
+	for _, f := range batch.Facts {
+		if !testGraphIdentRe.MatchString(f.Entity) {
+			t.Fatalf("fact entity %q violates server identRe", f.Entity)
+		}
+	}
+}
+
 const sampleNginxRelayConfig = `
+upstream xhttp_v2 { server 127.0.0.1:18082; keepalive 64; }
+
 server {
     listen 8880;
     server_name hk.example.internal;
 
-    location /x1 {
+    location /secret-xhttp-path-token-1 {
         proxy_pass http://127.0.0.1:18080;
         proxy_set_header Authorization "Bearer SUPER_SECRET_MUST_NOT_LEAK";
     }
 
-    location /x2 {
-        proxy_pass http://127.0.0.1:18082;
-    }
+    location /assets/secret-token-2/chunk { if ($cookie_sid = "") { return 404; } proxy_pass http://xhttp_v2; include /etc/nginx/xhttp-proxy.inc; }
 
     location /remote {
         proxy_pass https://198.51.100.10:443;
@@ -55,20 +101,28 @@ func TestParseNginxAndRealmProxyEdges(t *testing.T) {
 		t.Fatalf("expected 3 nginx edges, got %d: %+v", len(edges), edges)
 	}
 	raw, _ := json.Marshal(edges)
-	if strings.Contains(string(raw), "SUPER_SECRET_MUST_NOT_LEAK") {
-		t.Fatalf("secret header leaked into parsed nginx edges: %s", raw)
+	for _, forbidden := range []string{"SUPER_SECRET_MUST_NOT_LEAK", "secret-xhttp-path-token-1", "secret-token-2"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("sensitive string %q leaked into parsed nginx edges: %s", forbidden, raw)
+		}
 	}
-	var foundX1, foundX2 bool
+	var found18080, found18082, foundRemote bool
 	for _, e := range edges {
-		if e.Path == "/x1" && e.TargetHost == "127.0.0.1" && e.TargetPort == 18080 && e.SourceAddr == "8880" && e.ServerName == "hk.example.internal" {
-			foundX1 = true
+		if e.Path != "" {
+			t.Fatalf("expected location path omitted from parsed edge, got %+v", e)
 		}
-		if e.Path == "/x2" && e.TargetHost == "127.0.0.1" && e.TargetPort == 18082 {
-			foundX2 = true
+		if e.TargetHost == "127.0.0.1" && e.TargetPort == 18080 && e.SourceAddr == "8880" && e.ServerName == "hk.example.internal" {
+			found18080 = true
+		}
+		if e.TargetHost == "127.0.0.1" && e.TargetPort == 18082 && e.SourceAddr == "8880" {
+			found18082 = true
+		}
+		if e.TargetHost == "198.51.100.10" && e.TargetPort == 443 {
+			foundRemote = true
 		}
 	}
-	if !foundX1 || !foundX2 {
-		t.Fatalf("missing dual-path nginx edges: %+v", edges)
+	if !found18080 || !found18082 || !foundRemote {
+		t.Fatalf("missing expected nginx edges (18080=%v 18082=%v remote=%v): %+v", found18080, found18082, foundRemote, edges)
 	}
 
 	realmEdges := ParseRealmForwardEdges([]byte(sampleRealmConfig))
@@ -144,18 +198,109 @@ udp   UNCONN 0      0            *:37443            *:*    users:(("sing-box",pi
 		t.Fatalf("expected shared CommandCache to run ss once across sockmem+services, ran %d times", ssCalls.Load())
 	}
 
+	sockBatch := results[0].Batch
+	assertValidGraphBatch(t, sockBatch)
+	var foundWildcardListener bool
+	for _, e := range sockBatch.Entities {
+		if e.ID == "listener:node-gomami-hk/udp/any/37443/sing-box" {
+			foundWildcardListener = true
+		}
+	}
+	if !foundWildcardListener {
+		t.Fatalf("expected wildcard *:37443 sanitized to listener:node-gomami-hk/udp/any/37443/sing-box, got %+v", sockBatch.Entities)
+	}
+
 	svcBatch := results[1].Batch
+	assertValidGraphBatch(t, svcBatch)
+	if rawSvc, _ := json.Marshal(svcBatch); strings.Contains(string(rawSvc), "secret-token-2") || strings.Contains(string(rawSvc), "secret-xhttp-path-token-1") {
+		t.Fatalf("XHTTP location path leaked into service FactBatch: %s", rawSvc)
+	}
 	if len(svcBatch.Entities) != 3 {
 		t.Fatalf("expected 3 service entities (nginx, sing-box, xray), got %+v", svcBatch.Entities)
 	}
-	proxyEdgePaths := map[string]bool{}
+	proxyEdgePorts := map[string]bool{}
 	for _, ed := range svcBatch.Edges {
 		if ed.Rel == "proxies_to" && ed.From == "service:node-gomami-hk/nginx" && ed.To == "service:node-gomami-hk/xray" {
-			proxyEdgePaths[ed.Attrs["path"]] = true
+			if _, hasPath := ed.Attrs["path"]; hasPath {
+				t.Fatalf("proxies_to edge must not carry location path attr: %+v", ed)
+			}
+			proxyEdgePorts[ed.Attrs["target_port"]] = true
 		}
 	}
-	if !proxyEdgePaths["/x1"] || !proxyEdgePaths["/x2"] {
-		t.Fatalf("expected nginx -> xray proxies_to edges for /x1 and /x2, got %+v", svcBatch.Edges)
+	if !proxyEdgePorts["18080"] || !proxyEdgePorts["18082"] {
+		t.Fatalf("expected nginx -> xray proxies_to edges for ports 18080 and 18082, got %+v", svcBatch.Edges)
+	}
+}
+
+func TestNginxCrossFileAndMultilineUpstreamsAndSanitizedListeners(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 5, 0, 0, time.UTC)
+	ssOut := `tcp   LISTEN 0      128    [fe80::1%eth0]:53      [::]:*       users:(("systemd-resolve",pid=101,fd=5))
+	 skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d0)
+tcp   LISTEN 0      511    0.0.0.0:80             0.0.0.0:*    users:(("nginx",pid=202,fd=6))
+	 skmem:(r0,rb131072,t0,tb16384,f0,w0,o0,bl0,d0)
+tcp   LISTEN 0      4096   127.0.0.1:18082        0.0.0.0:*    users:(("xray",pid=303,fd=7))
+	 skmem:(r0,rb131072,t0,tb16384,f0,w0,o0,bl0,d0)
+udp   UNCONN 0      0      *:37443                *:*          users:(("sing-box",pid=404,fd=8))
+	 skmem:(r0,rb16777216,t0,tb16777216,f0,w0,o0,bl0,d1)
+`
+	files := map[string][]byte{
+		"/etc/nginx/conf.d/upstreams.conf": []byte(`
+upstream xhttp_pool {
+    server 127.0.0.1:18082 weight=5;
+    server unix:/run/ignored.sock;
+    keepalive 64;
+}
+`),
+		"/etc/nginx/sites-enabled/default": []byte(`
+server {
+    listen 80 default_server;
+    location /top-secret-path { proxy_pass http://xhttp_pool; }
+}
+`),
+	}
+	runner := func(_ context.Context, _ string, _ ...string) ([]byte, error) { return []byte(ssOut), nil }
+	svcCol := ServiceCollector{
+		Glob: func(pat string) ([]string, error) {
+			if strings.Contains(pat, "conf.d") {
+				return []string{"/etc/nginx/conf.d/upstreams.conf"}, nil
+			}
+			if strings.Contains(pat, "sites-enabled") {
+				return []string{"/etc/nginx/sites-enabled/default"}, nil
+			}
+			return nil, nil
+		},
+		ReadFile: func(path string) ([]byte, error) {
+			if b, ok := files[path]; ok {
+				return b, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		ReadProc: func(pid int) ProcessInfo { return ProcessInfo{PID: pid} },
+	}
+	sched := NewScheduler(SchedulerOptions{
+		NodeID:     "gomami-jpn",
+		Now:        func() time.Time { return now },
+		Runner:     runner,
+		Collectors: []Collector{SockMemCollector{}, svcCol},
+	})
+	results := sched.Tick(context.Background(), false)
+	for _, r := range results {
+		if r.Err != nil {
+			t.Fatalf("collector %s error: %v", r.Collector, r.Err)
+		}
+		assertValidGraphBatch(t, r.Batch)
+	}
+	var linked bool
+	for _, ed := range results[1].Batch.Edges {
+		if ed.Rel == "proxies_to" && ed.From == "service:gomami-jpn/nginx" && ed.To == "service:gomami-jpn/xray" && ed.Attrs["target_port"] == "18082" {
+			linked = true
+		}
+	}
+	if !linked {
+		t.Fatalf("expected cross-file nginx upstream to link nginx -> xray:18082, got %+v", results[1].Batch.Edges)
+	}
+	if raw, _ := json.Marshal(results[1].Batch); strings.Contains(string(raw), "top-secret-path") {
+		t.Fatalf("location path leaked: %s", raw)
 	}
 }
 
