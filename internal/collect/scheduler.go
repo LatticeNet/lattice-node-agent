@@ -290,3 +290,16 @@ func (s *Scheduler) SyncStoredHash(collector, storedHash string) {
 		st.lastFullSent = time.Time{}
 	}
 }
+
+// MarkUnsent resets a collector's run and hash state after a failed upload so
+// the very next tick retries a full send rather than waiting a full cadence
+// (critical for slow-cadence collectors like 6h cert checks).
+func (s *Scheduler) MarkUnsent(collector string) {
+	st := s.states[collector]
+	if st == nil {
+		return
+	}
+	st.lastRun = time.Time{}
+	st.lastHash = ""
+	st.lastFullSent = time.Time{}
+}

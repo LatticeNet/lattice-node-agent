@@ -254,6 +254,13 @@ func TestSchedulerCadenceHashSuppressionAndVeto(t *testing.T) {
 		t.Fatalf("expected full resend after stored hash mismatch, got %+v", res6)
 	}
 
+	// MarkUnsent resets cadence and hash so a failed upload retries immediately on the next tick.
+	sched.MarkUnsent("sockmem")
+	resRetry := sched.Tick(context.Background(), false)
+	if len(resRetry) != 1 || resRetry[0].Collector != "sockmem" || !resRetry[0].Emit || resRetry[0].Batch.HashOnly {
+		t.Fatalf("expected immediate full retry for sockmem after MarkUnsent, got %+v", resRetry)
+	}
+
 	// Disabled collector (node-side veto) never runs.
 	vetoed := NewScheduler(SchedulerOptions{
 		NodeID:     "node-veto",

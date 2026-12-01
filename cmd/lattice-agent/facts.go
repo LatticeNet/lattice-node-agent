@@ -1,0 +1,74 @@
+package main
+
+import (
+	"context"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/LatticeNet/lattice-node-agent/internal/collect"
+	"github.com/LatticeNet/lattice-node-agent/internal/guardreality"
+	"github.com/LatticeNet/lattice-sdk/model"
+)
+
+const factReportTimeout = 10 * time.Second
+
+func buildFactScheduler(nodeID, disableCollectors, certTargets string) *collect.Scheduler {
+	var disabled []string
+	for _, part := range strings.Split(disableCollectors, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			disabled = append(disabled, s)
+		}
+	}
+	collectors := []collect.Collector{
+		collect.KernelNetCollector{},
+		collect.SockMemCollector{},
+		collect.ServiceCollector{},
+		collect.DockerCollector{},
+	}
+	if targets := collect.ParseCertTargets(certTargets); len(targets) > 0 {
+		collectors = append(collectors, collect.CertCollector{Targets: targets})
+	}
+	return collect.NewScheduler(collect.SchedulerOptions{
+		NodeID:     nodeID,
+		Runner:     collect.Runner(guardreality.RunBoundedCommand),
+		Disabled:   disabled,
+		Collectors: collectors,
+	})
+}
+
+// reportHostFacts ticks the cadence-aware collector scheduler and posts only
+// changed batches (or hash-only TTL keepalives) to POST /api/agent/facts.
+// A server returning needs_full=true triggers a full resend on the next tick.
+func reportHostFacts(ctx context.Context, cfg agentConfig, sched *collect.Scheduler) error {
+	if !cfg.ReportFacts || sched == nil {
+		return nil
+	}
+	results := sched.Tick(ctx, true)
+	var firstErr error
+	for _, res := range results {
+		if res.Err != nil {
+			log.Printf("fact collector %s error: %v", res.Collector, res.Err)
+			if firstErr == nil {
+				firstErr = res.Err
+			}
+			continue
+		}
+		if !res.Emit {
+			continue
+		}
+		var ack model.FactBatchAck
+		if err := postJSONContext(ctx, cfg.Server+"/api/agent/facts", cfg.Token, res.Batch, &ack); err != nil {
+			sched.MarkUnsent(res.Collector)
+			log.Printf("fact report %s failed: %v", res.Collector, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if ack.NeedsFull || (ack.StoredHash != "" && ack.StoredHash != res.Batch.Hash) {
+			sched.SyncStoredHash(res.Collector, ack.StoredHash)
+		}
+	}
+	return firstErr
+}
