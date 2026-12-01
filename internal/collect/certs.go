@@ -161,9 +161,9 @@ func (c CertCollector) Collect(ctx context.Context, nodeID string, at time.Time,
 			name = obs.Address
 		}
 		entities = append(entities, model.GraphEntity{
-			ID:     truncateString(id, 192),
-			Kind:   "cert",
-			Name:   truncateString(name, 192),
+			ID:   truncateString(id, 192),
+			Kind: "cert",
+			Name: truncateString(name, 192),
 			Labels: map[string]string{
 				"address": truncateString(obs.Address, 256),
 			},
