@@ -218,24 +218,32 @@ func (c SockMemCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 	entities := make([]model.GraphEntity, 0, len(entries))
 	edges := make([]model.GraphEdge, 0, len(entries))
 	facts := make([]model.GraphFact, 0, len(entries))
+	seenID := map[string]int{}
 
 	for _, e := range entries {
-		id := fmt.Sprintf("listener:%s/%s/%s/%d", nodeID, e.Proto, e.Address, e.Port)
+		addrSeg := sanitizeListenerAddr(e.Address)
+		id := fmt.Sprintf("listener:%s/%s/%s/%d", nodeID, e.Proto, addrSeg, e.Port)
 		if e.Process != "" {
-			id += "/" + e.Process
+			id += "/" + sanitizeEntitySegment(e.Process)
 		}
+		id = truncateString(id, 192)
+		if _, dup := seenID[id]; dup {
+			continue
+		}
+		seenID[id] = len(entities)
 		labels := map[string]string{
 			"proto":   e.Proto,
-			"address": e.Address,
+			"address": truncateString(e.Address, 256),
 			"port":    strconv.Itoa(e.Port),
 		}
 		if e.Process != "" {
-			labels["process"] = e.Process
+			labels["process"] = truncateString(e.Process, 256)
 		}
 		name := fmt.Sprintf("%s %s:%d", e.Proto, e.Address, e.Port)
 		if e.Process != "" {
 			name = e.Process + " (" + name + ")"
 		}
+		name = truncateString(name, 192)
 		entities = append(entities, model.GraphEntity{
 			ID:     id,
 			Kind:   "listener",
@@ -273,4 +281,27 @@ func (c SockMemCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 		Edges:      edges,
 		Facts:      facts,
 	}, nil
+}
+
+// sanitizeListenerAddr normalizes a listening IP/wildcard from `ss` into a
+// graph entity ID segment matching server identRe (`[a-zA-Z0-9._:/@-]`).
+// Wildcard `*` becomes `any`; any unexpected character becomes `_`.
+func sanitizeListenerAddr(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" || trimmed == "*" {
+		return "any"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == ':' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "any"
+	}
+	return b.String()
 }

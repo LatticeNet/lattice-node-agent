@@ -160,22 +160,20 @@ func (c CertCollector) Collect(ctx context.Context, nodeID string, at time.Time,
 		if name == "" {
 			name = obs.Address
 		}
-		labels := map[string]string{
-			"address": obs.Address,
-		}
+		entities = append(entities, model.GraphEntity{
+			ID:     truncateString(id, 192),
+			Kind:   "cert",
+			Name:   truncateString(name, 192),
+			Labels: map[string]string{
+				"address": truncateString(obs.Address, 256),
+			},
+		})
 		if obs.ServerName != "" {
-			labels["sni"] = obs.ServerName
+			entities[len(entities)-1].Labels["sni"] = truncateString(obs.ServerName, 256)
 		}
 		if obs.IssuerCN != "" {
-			labels["issuer"] = obs.IssuerCN
+			entities[len(entities)-1].Labels["issuer"] = truncateString(obs.IssuerCN, 256)
 		}
-
-		entities = append(entities, model.GraphEntity{
-			ID:     id,
-			Kind:   "cert",
-			Name:   name,
-			Labels: labels,
-		})
 		edges = append(edges, model.GraphEdge{
 			From: id,
 			To:   nodeEntityID,

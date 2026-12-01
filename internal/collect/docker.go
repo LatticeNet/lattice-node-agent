@@ -161,18 +161,19 @@ func (c DockerCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 			}
 		}
 		seg := sanitizeEntitySegment(name)
-		entityID := fmt.Sprintf("container:%s/%s", nodeID, seg)
+		entityID := truncateString(fmt.Sprintf("container:%s/%s", nodeID, seg), 192)
 
 		labels := map[string]string{
-			"image": ctr.Image,
-			"state": ctr.State,
+			"image": truncateString(ctr.Image, 256),
+			"state": truncateString(ctr.State, 256),
 		}
 		// Forward ONLY explicitly namespaced Lattice metadata labels.
 		for k, v := range ctr.Labels {
-			if strings.HasPrefix(k, "org.latticenet.service.") {
-				sub := strings.TrimPrefix(k, "org.latticenet.service.")
-				if sub != "" && len(v) <= 128 {
-					labels["lattice."+sub] = v
+			if strings.HasPrefix(k, "org.latticenet.service.") && len(labels) < 32 {
+				sub := sanitizeEntitySegment(strings.TrimPrefix(k, "org.latticenet.service."))
+				lkey := "lattice." + sub
+				if sub != "unknown" && len(lkey) <= 64 && len(v) <= 128 {
+					labels[lkey] = v
 				}
 			}
 		}
@@ -180,7 +181,7 @@ func (c DockerCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 		entities = append(entities, model.GraphEntity{
 			ID:     entityID,
 			Kind:   "container",
-			Name:   name,
+			Name:   truncateString(name, 192),
 			Labels: labels,
 		})
 		edges = append(edges, model.GraphEdge{

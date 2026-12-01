@@ -95,27 +95,104 @@ func classifyServiceKind(proc, exe string) string {
 }
 
 var (
-	nginxServerNameRe = regexp.MustCompile(`(?i)\bserver_name\s+([^;]+);`)
-	nginxListenRe     = regexp.MustCompile(`(?i)\blisten\s+([^;]+);`)
-	nginxLocationRe   = regexp.MustCompile(`(?i)\blocation\s+(?:=\s*|~\*?\s*|\^~\s*)?([^\s{]+)\s*\{`)
-	nginxProxyPassRe  = regexp.MustCompile(`(?i)\b(?:proxy_pass|grpc_pass)\s+(?:https?|grpcs?)://([^/;\s]+)`)
-	realmListenRe     = regexp.MustCompile(`(?i)\blisten\s*=\s*"([^"]+)"`)
-	realmRemoteRe     = regexp.MustCompile(`(?i)\bremote\s*=\s*"([^"]+)"`)
+	nginxServerBlockRe    = regexp.MustCompile(`(?i)^server\s*\{`)
+	nginxUpstreamStartRe  = regexp.MustCompile(`(?i)\bupstream\s+([^\s{;]+)\s*\{`)
+	nginxUpstreamServerRe = regexp.MustCompile(`(?i)\bserver\s+([^;\s]+)`)
+	nginxServerNameRe     = regexp.MustCompile(`(?i)\bserver_name\s+([^;]+);`)
+	nginxListenRe         = regexp.MustCompile(`(?i)\blisten\s+([^;]+);`)
+	nginxProxyPassRe      = regexp.MustCompile(`(?i)\b(?:proxy_pass|grpc_pass)\s+(https?|grpcs?)://([^/;\s]+)`)
+	realmListenRe         = regexp.MustCompile(`(?i)\blisten\s*=\s*"([^"]+)"`)
+	realmRemoteRe         = regexp.MustCompile(`(?i)\bremote\s*=\s*"([^"]+)"`)
 )
 
-// ParseNginxProxyEdges extracts structural reverse-proxy forwarding edges
-// (listen port, server_name, location path, upstream host:port) from an nginx
-// config snippet without capturing headers, tokens, auth directives, or raw text.
-func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
+type nginxUpstreamTarget struct {
+	Host string
+	Port int
+}
+
+// parseNginxUpstreams extracts named `upstream <name> { server <host:port>; ... }`
+// blocks (single-line or multi-line) into out, ignoring unix sockets and weights.
+func parseNginxUpstreams(raw []byte, out map[string][]nginxUpstreamTarget) {
 	lines := strings.Split(string(raw), "\n")
 	var (
-		edges         []ProxyEdge
-		serverNames   []string
-		listenPorts   []string
-		currentLoc    string
 		braceDepth    int
-		serverDepth   = -1
-		locationDepth = -1
+		upstreamName  string
+		upstreamDepth = -1
+		seen          = map[string]struct{}{}
+	)
+	for name, list := range out {
+		for _, t := range list {
+			seen[fmt.Sprintf("%s|%s|%d", name, t.Host, t.Port)] = struct{}{}
+		}
+	}
+
+	for _, rawLine := range lines {
+		line := rawLine
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		scanSeg := ""
+		if upstreamName == "" {
+			if loc := nginxUpstreamStartRe.FindStringSubmatchIndex(trimmed); len(loc) == 4 {
+				upstreamName = trimmed[loc[2]:loc[3]]
+				upstreamDepth = braceDepth + 1
+				scanSeg = trimmed[loc[1]:]
+			}
+		} else {
+			scanSeg = trimmed
+		}
+		if upstreamName != "" && scanSeg != "" {
+			for _, m := range nginxUpstreamServerRe.FindAllStringSubmatch(scanSeg, -1) {
+				targetRaw := strings.TrimSpace(m[1])
+				if targetRaw == "" || strings.HasPrefix(strings.ToLower(targetRaw), "unix:") {
+					continue
+				}
+				host, port, ok := splitHostPortDefault(targetRaw, 80)
+				if !ok || port <= 0 {
+					continue
+				}
+				key := fmt.Sprintf("%s|%s|%d", upstreamName, host, port)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				out[upstreamName] = append(out[upstreamName], nginxUpstreamTarget{Host: host, Port: port})
+			}
+		}
+		braceDepth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
+		if braceDepth < 0 {
+			braceDepth = 0
+		}
+		if upstreamDepth >= 0 && braceDepth < upstreamDepth {
+			upstreamName = ""
+			upstreamDepth = -1
+		}
+	}
+}
+
+// ParseNginxProxyEdges extracts structural reverse-proxy forwarding edges
+// (listen port, server_name, upstream host:port) from an nginx config snippet.
+// Location paths, headers, cookies, auth directives, and raw config text are
+// intentionally omitted so secret routing paths (such as XHTTP tokens) never
+// leave the host.
+func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
+	upstreams := map[string][]nginxUpstreamTarget{}
+	parseNginxUpstreams(raw, upstreams)
+	return parseNginxProxyEdgesWithUpstreams(raw, upstreams)
+}
+
+func parseNginxProxyEdgesWithUpstreams(raw []byte, upstreams map[string][]nginxUpstreamTarget) []ProxyEdge {
+	lines := strings.Split(string(raw), "\n")
+	var (
+		edges       []ProxyEdge
+		serverNames []string
+		listenPorts []string
+		braceDepth  int
+		serverDepth = -1
 	)
 	seen := map[string]struct{}{}
 
@@ -128,15 +205,10 @@ func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
 		if trimmed == "" {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "server") && strings.Contains(trimmed, "{") && serverDepth < 0 {
+		if serverDepth < 0 && nginxServerBlockRe.MatchString(trimmed) {
 			serverDepth = braceDepth + 1
 			serverNames = nil
 			listenPorts = nil
-			currentLoc = ""
-		}
-		if m := nginxLocationRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			currentLoc = m[1]
-			locationDepth = braceDepth + 1
 		}
 		if m := nginxServerNameRe.FindStringSubmatch(trimmed); len(m) == 2 {
 			for _, f := range strings.Fields(m[1]) {
@@ -151,26 +223,39 @@ func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
 				listenPorts = append(listenPorts, toks[0])
 			}
 		}
-		if m := nginxProxyPassRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			host, port, ok := splitHostPortDefault(m[1], 80)
-			if ok && port > 0 {
-				sni := ""
-				if len(serverNames) > 0 {
-					sni = serverNames[0]
-				}
-				src := ""
-				if len(listenPorts) > 0 {
-					src = listenPorts[0]
-				}
+		for _, m := range nginxProxyPassRe.FindAllStringSubmatch(trimmed, -1) {
+			if len(m) != 3 {
+				continue
+			}
+			scheme := strings.ToLower(m[1])
+			targetRaw := strings.TrimSpace(m[2])
+			defaultPort := 80
+			if scheme == "https" || scheme == "grpcs" {
+				defaultPort = 443
+			}
+			var targets []nginxUpstreamTarget
+			if resolved, ok := upstreams[targetRaw]; ok && len(resolved) > 0 {
+				targets = resolved
+			} else if host, port, ok := splitHostPortDefault(targetRaw, defaultPort); ok && port > 0 {
+				targets = []nginxUpstreamTarget{{Host: host, Port: port}}
+			}
+			sni := ""
+			if len(serverNames) > 0 {
+				sni = serverNames[0]
+			}
+			src := ""
+			if len(listenPorts) > 0 {
+				src = listenPorts[0]
+			}
+			for _, tgt := range targets {
 				edge := ProxyEdge{
 					SourceAddr: src,
 					ServerName: sni,
-					Path:       currentLoc,
-					TargetHost: host,
-					TargetPort: port,
+					TargetHost: tgt.Host,
+					TargetPort: tgt.Port,
 					Proto:      "http",
 				}
-				key := fmt.Sprintf("%s|%s|%s|%s|%d", edge.SourceAddr, edge.ServerName, edge.Path, edge.TargetHost, edge.TargetPort)
+				key := fmt.Sprintf("%s|%s|%s|%d", edge.SourceAddr, edge.ServerName, edge.TargetHost, edge.TargetPort)
 				if _, dup := seen[key]; !dup {
 					seen[key] = struct{}{}
 					edges = append(edges, edge)
@@ -182,15 +267,10 @@ func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
 		if braceDepth < 0 {
 			braceDepth = 0
 		}
-		if locationDepth >= 0 && braceDepth < locationDepth {
-			currentLoc = ""
-			locationDepth = -1
-		}
 		if serverDepth >= 0 && braceDepth < serverDepth {
 			serverDepth = -1
 			serverNames = nil
 			listenPorts = nil
-			currentLoc = ""
 		}
 	}
 	sortProxyEdges(edges)
@@ -375,7 +455,7 @@ func (c ServiceCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 		}
 		kind := classifyServiceKind(procName, pinfo.Exe)
 		svcKey := sanitizeEntitySegment(procName)
-		entityID := fmt.Sprintf("service:%s/%s", nodeID, svcKey)
+		entityID := truncateString(fmt.Sprintf("service:%s/%s", nodeID, svcKey), 192)
 
 		agg := byService[entityID]
 		if agg == nil {
@@ -393,7 +473,7 @@ func (c ServiceCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 	// Passive config edge discovery for nginx and realm (bounded reads, max 1 MiB/file).
 	nginxGlobs := c.NginxConfigGlob
 	if len(nginxGlobs) == 0 {
-		nginxGlobs = []string{"/etc/nginx/sites-enabled/*", "/etc/nginx/conf.d/*.conf"}
+		nginxGlobs = []string{"/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"}
 	}
 	realmGlobs := c.RealmConfigGlob
 	if len(realmGlobs) == 0 {
@@ -401,18 +481,32 @@ func (c ServiceCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 	}
 
 	var nginxEdges, realmEdges []ProxyEdge
+	var nginxFiles [][]byte
+	seenNginxFile := map[string]struct{}{}
+	nginxUpstreams := map[string][]nginxUpstreamTarget{}
 	for _, pat := range nginxGlobs {
 		files, _ := globFn(pat)
+		sort.Strings(files)
 		for _, f := range files {
+			if _, dup := seenNginxFile[f]; dup {
+				continue
+			}
+			seenNginxFile[f] = struct{}{}
 			raw, rerr := readFile(f)
 			if rerr != nil || len(raw) > 1<<20 {
 				continue
 			}
-			nginxEdges = append(nginxEdges, ParseNginxProxyEdges(raw)...)
+			parseNginxUpstreams(raw, nginxUpstreams)
+			nginxFiles = append(nginxFiles, raw)
 		}
 	}
+	for _, raw := range nginxFiles {
+		nginxEdges = append(nginxEdges, parseNginxProxyEdgesWithUpstreams(raw, nginxUpstreams)...)
+	}
+	sortProxyEdges(nginxEdges)
 	for _, pat := range realmGlobs {
 		files, _ := globFn(pat)
+		sort.Strings(files)
 		for _, f := range files {
 			raw, rerr := readFile(f)
 			if rerr != nil || len(raw) > 1<<20 {
@@ -448,7 +542,7 @@ func (c ServiceCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 		entities = append(entities, model.GraphEntity{
 			ID:     id,
 			Kind:   "service",
-			Name:   agg.process,
+			Name:   truncateString(agg.process, 192),
 			Labels: labels,
 		})
 		edges = append(edges, model.GraphEdge{
@@ -477,10 +571,12 @@ func (c ServiceCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 	}
 
 	// Link nginx -> local backend services (e.g. nginx:80/8880 -> xray:18080/18082 or docker:8008).
-	nginxID := fmt.Sprintf("service:%s/nginx", nodeID)
+	// Intentionally omits location paths so XHTTP secret paths never enter graph.db.
+	nginxID := truncateString(fmt.Sprintf("service:%s/nginx", nodeID), 192)
 	if _, hasNginx := byService[nginxID]; hasNginx {
 		seenEdge := map[string]struct{}{}
-		for seq, pe := range nginxEdges {
+		seq := 0
+		for _, pe := range nginxEdges {
 			if !isLoopbackHost(pe.TargetHost) {
 				continue
 			}
@@ -488,28 +584,26 @@ func (c ServiceCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 			if !ok || targetID == nginxID {
 				continue
 			}
-			key := fmt.Sprintf("%s|%s|%s", nginxID, targetID, pe.Path)
+			key := fmt.Sprintf("%s|%s|%s|%s|%d", nginxID, targetID, pe.SourceAddr, pe.ServerName, pe.TargetPort)
 			if _, dup := seenEdge[key]; dup {
 				continue
 			}
 			seenEdge[key] = struct{}{}
+			seq++
 			attrs := map[string]string{
 				"target_port": strconv.Itoa(pe.TargetPort),
 			}
-			if pe.Path != "" {
-				attrs["path"] = pe.Path
-			}
 			if pe.ServerName != "" {
-				attrs["server_name"] = pe.ServerName
+				attrs["server_name"] = truncateString(pe.ServerName, 256)
 			}
 			if pe.SourceAddr != "" {
-				attrs["listen"] = pe.SourceAddr
+				attrs["listen"] = truncateString(pe.SourceAddr, 256)
 			}
 			edges = append(edges, model.GraphEdge{
 				From:  nginxID,
 				To:    targetID,
 				Rel:   "proxies_to",
-				Seq:   seq + 1,
+				Seq:   seq,
 				Attrs: attrs,
 			})
 		}
@@ -574,4 +668,11 @@ func sanitizeEntitySegment(s string) string {
 		return "unknown"
 	}
 	return b.String()
+}
+
+func truncateString(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max]
 }
