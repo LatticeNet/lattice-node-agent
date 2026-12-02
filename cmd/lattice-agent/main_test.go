@@ -53,8 +53,8 @@ func (r *countingTaskRunner) Run(task model.Task) model.TaskResult {
 // node look like it never took the update it just took. Pinning it here means
 // the bump is a deliberate edit rather than something that drifts.
 func TestVersionMatchesCurrentRelease(t *testing.T) {
-	if version != "0.3.10-alpha.10" {
-		t.Fatalf("version = %q, want 0.3.10-alpha.10", version)
+	if version != "0.3.10" {
+		t.Fatalf("version = %q, want 0.3.10", version)
 	}
 }
 
@@ -63,8 +63,8 @@ func TestCompatibilityPayloadIsEmbedded(t *testing.T) {
 	if got.ServerMin == "" || got.DashboardMin == "" || got.Channel == "" {
 		t.Fatalf("compatibility metadata must be embedded: %+v", got)
 	}
-	if got.Channel != "alpha" {
-		t.Fatalf("compatibility channel = %q, want alpha", got.Channel)
+	if got.Channel != "stable" {
+		t.Fatalf("compatibility channel = %q, want stable", got.Channel)
 	}
 	// The floors stay on design-15 prerelease coordinates on purpose: no stable
 	// server or dashboard satisfies this agent yet (stable server is still v0.2.1),
