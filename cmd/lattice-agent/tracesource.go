@@ -741,6 +741,21 @@ func (c *traceCollector) restartStream(cfg agentConfig, level model.TraceLevel, 
 	go c.streamLogs(streamCtx, client, asm, guard, string(level), epoch)
 }
 
+// resetEndpoint takes the pipeline down after the agent moved to another
+// control plane or node ID, which the shipper and assembler captured when
+// they started. What is in flight is flushed to the old endpoint as stop
+// does; the next reconcile starts the pipeline again against the new one.
+// It holds applyMu so a trace config pushed on the control socket at the
+// same moment cannot interleave with it.
+func (c *traceCollector) resetEndpoint(cfg agentConfig) {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	c.mu.Lock()
+	c.cfg = cfg
+	c.mu.Unlock()
+	c.stop()
+}
+
 // stop takes the whole collector down and does NOT discard what is in flight:
 // the assembler is drained one last time and the shipper is given a bounded,
 // independent context to deliver it. Cancelling and walking away is how pending

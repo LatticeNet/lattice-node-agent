@@ -32,6 +32,7 @@ func Collect() model.HostFacts {
 		facts.BootTime = now.Add(-time.Duration(up) * time.Second) // #nosec G115 -- seconds of uptime from /proc/uptime, far below 2^63
 	}
 	facts.Virtualization = detectVirtualization()
+	facts.InitSystem, facts.FlashStorage = edgeFacts(runtime.GOOS, facts.Virtualization)
 	return facts
 }
 

@@ -494,6 +494,17 @@ func (r *terminalRunner) finishStream(ctx context.Context, reason *string) {
 	_ = r.postStatus(model.TerminalClosed, msg)
 }
 
+// terminalStreamDialer honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY, as the
+// agent's HTTP requests do, so a node behind an egress proxy can stream.
+func terminalStreamDialer() *websocket.Dialer {
+	return &websocket.Dialer{
+		HandshakeTimeout: terminalStreamDialTimeout,
+		ReadBufferSize:   terminalStreamChunk,
+		WriteBufferSize:  terminalStreamChunk,
+		Proxy:            http.ProxyFromEnvironment,
+	}
+}
+
 func (r *terminalRunner) dialTerminalStream(ctx context.Context) (*websocket.Conn, error) {
 	wsURL, err := terminalStreamURL(r.cfg.Server, r.cfg.NodeID, r.session.ID)
 	if err != nil {
@@ -501,11 +512,7 @@ func (r *terminalRunner) dialTerminalStream(ctx context.Context) (*websocket.Con
 	}
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+r.cfg.Token)
-	dialer := websocket.Dialer{
-		HandshakeTimeout: terminalStreamDialTimeout,
-		ReadBufferSize:   terminalStreamChunk,
-		WriteBufferSize:  terminalStreamChunk,
-	}
+	dialer := terminalStreamDialer()
 	conn, resp, err := dialer.DialContext(ctx, wsURL, header)
 	if err != nil {
 		if resp != nil {

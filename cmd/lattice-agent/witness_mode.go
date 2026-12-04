@@ -32,7 +32,8 @@ const witnessStatusEnv = "LATTICE_WITNESS_STATUS_FILE"
 
 // runWitnessMode runs or checks the witness. With check it validates the
 // config and the key file and prints what it would watch, never the key.
-func runWitnessMode(configPath string, check bool, out io.Writer) error {
+// leasePublicKey, when set, overrides the config's lease_pubkey.
+func runWitnessMode(configPath, leasePublicKey string, check bool, out io.Writer) error {
 	if strings.TrimSpace(configPath) == "" {
 		return errors.New("-witness needs the path of the witness config")
 	}
@@ -44,11 +45,21 @@ func runWitnessMode(configPath string, check bool, out io.Writer) error {
 		if _, err := witness.ReadDeviceKey(cfg.BarkDeviceKeyFile); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(out, "witness config ok: sha256=%s node=%q health=%s references=%d bark=%s key_file=%s interval=%s hold=%s recover=%s state=%s\n",
-			sha, cfg.NodeName, cfg.HealthURL, len(cfg.ReferenceURLs), cfg.BarkURL, cfg.BarkDeviceKeyFile, cfg.Interval(), cfg.Hold(), cfg.Recover(), cfg.State())
+		if k := strings.TrimSpace(leasePublicKey); k != "" {
+			if _, err := witness.ParseLeasePublicKey(k); err != nil {
+				return err
+			}
+			cfg.LeasePublicKey = k
+		}
+		leases := "off"
+		if cfg.LeasePublicKey != "" {
+			leases = "on lease_file=" + cfg.Lease()
+		}
+		_, err = fmt.Fprintf(out, "witness config ok: sha256=%s node=%q health=%s references=%d bark=%s key_file=%s interval=%s hold=%s recover=%s state=%s maintenance_leases=%s\n",
+			sha, cfg.NodeName, cfg.HealthURL, len(cfg.ReferenceURLs), cfg.BarkURL, cfg.BarkDeviceKeyFile, cfg.Interval(), cfg.Hold(), cfg.Recover(), cfg.State(), leases)
 		return err
 	}
-	w, err := witness.Start(configPath)
+	w, err := witness.StartWithLeaseKey(configPath, leasePublicKey)
 	if err != nil {
 		return err
 	}

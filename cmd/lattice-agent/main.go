@@ -39,12 +39,14 @@ import (
 	"github.com/LatticeNet/lattice-node-agent/internal/prefetch"
 	"github.com/LatticeNet/lattice-node-agent/internal/prober"
 	"github.com/LatticeNet/lattice-node-agent/internal/proxyusage"
+	"github.com/LatticeNet/lattice-node-agent/internal/sealkey"
 	"github.com/LatticeNet/lattice-node-agent/internal/singboxdiscover"
 	"github.com/LatticeNet/lattice-node-agent/internal/singboxlive"
 	"github.com/LatticeNet/lattice-node-agent/internal/singboxstatsapi"
 	"github.com/LatticeNet/lattice-node-agent/internal/sshwatch"
 	"github.com/LatticeNet/lattice-node-agent/internal/taskexec"
 	"github.com/LatticeNet/lattice-node-agent/internal/taskoutbox"
+	"github.com/LatticeNet/lattice-node-agent/internal/wgrefresh"
 	"github.com/LatticeNet/lattice-node-agent/internal/witness"
 	"github.com/LatticeNet/lattice-sdk/model"
 )
@@ -103,7 +105,16 @@ func capabilitiesFor(linechainReady bool) []string {
 }
 
 type agentConfig struct {
-	Server             string
+	// Server is the control plane in use: -server, or the fallback the
+	// rotation moved to (see controlplane.go).
+	Server string
+	// FallbackServers is -fallback-servers, comma-separated.
+	FallbackServers string
+	// planes is the control-plane rotation; nil only in tests that build a
+	// bare config.
+	planes *controlPlanes
+	// NodeID is the active node ID: -node-id, or the canonical ID the server
+	// rekeyed this node to (see canonical_node_id.go).
 	NodeID             string
 	Token              string
 	Interval           time.Duration
@@ -210,6 +221,12 @@ type agentConfig struct {
 	TaskOutboxDir             string
 	LinechainTxnDir           string
 	LinechainReady            bool
+	// WGReresolveInterval is how often WireGuard peers with a DNS endpoint
+	// are re-resolved; 0 disables it.
+	WGReresolveInterval time.Duration
+	// SealPublicKey is the age recipient of the node's seal key, reported
+	// on hello and heartbeat; empty without a state directory.
+	SealPublicKey string
 
 	// SingBoxScriptCaps is what the node's sb script reports it can do, as
 	// "sb:<cap>" names from a fixed allowlist (sbcaps.go). Empty without
@@ -254,7 +271,10 @@ func main() {
 	var applyLinechain bool
 	var witnessConfig string
 	var witnessCheck bool
+	var witnessLeasePubKey string
 	flag.StringVar(&cfg.Server, "server", env("LATTICE_SERVER", "http://127.0.0.1:8088"), "server base URL")
+	flag.StringVar(&cfg.FallbackServers, "fallback-servers", os.Getenv("LATTICE_FALLBACK_SERVERS"), "comma-separated fallback control-plane base URLs, tried in order when -server stops answering (the server can add more; they are kept in the state directory)")
+	flag.DurationVar(&cfg.WGReresolveInterval, "wg-reresolve-interval", envDuration("LATTICE_WG_RERESOLVE_INTERVAL", wgrefresh.DefaultInterval), "re-resolve WireGuard wg0 peers whose endpoint is a DNS name this often, when /etc/wireguard/wg0.conf and wg exist (0 disables)")
 	flag.StringVar(&cfg.NodeID, "node-id", os.Getenv("LATTICE_NODE_ID"), "node id")
 	flag.StringVar(&cfg.Token, "token", os.Getenv("LATTICE_NODE_TOKEN"), "node enrollment token")
 	flag.DurationVar(&cfg.Interval, "interval", 10*time.Second, "metrics interval")
@@ -326,6 +346,7 @@ func main() {
 	flag.BoolVar(&printCompat, "compat-json", false, "print embedded server/dashboard compatibility metadata and exit")
 	flag.StringVar(&witnessConfig, "witness", "", "run as the control-plane witness with this config file (its own process and unit; needs no node token)")
 	flag.BoolVar(&witnessCheck, "witness-check", false, "with -witness: validate the config and the device key file, print a summary without the key, and exit")
+	flag.StringVar(&witnessLeasePubKey, "witness-lease-pubkey", os.Getenv("LATTICE_WITNESS_LEASE_PUBKEY"), "with -witness: operator Ed25519 public key (hex or base64) that signs maintenance leases; overrides the config's lease_pubkey")
 	flag.BoolVar(&printGuardManagedSHA, "guard-managed-sha", false, "print the canonical SHA-256 of the managed lattice_guard nft table and exit")
 	flag.BoolVar(&printFacts, "print-facts", false, "run the read-only host fact collectors once, print JSON batches to stdout, and exit")
 	flag.BoolVar(&cfg.ReportFacts, "report-facts", env("LATTICE_REPORT_FACTS", "0") == "1", "enable low-intrusion host fact collectors posting to /api/agent/facts (Design 34; opt-in)")
@@ -367,7 +388,7 @@ func main() {
 		return
 	}
 	if witnessConfig != "" || witnessCheck {
-		if err := runWitnessMode(witnessConfig, witnessCheck, os.Stdout); err != nil {
+		if err := runWitnessMode(witnessConfig, witnessLeasePubKey, witnessCheck, os.Stdout); err != nil {
 			log.Fatalf("witness: %v", err)
 		}
 		return
@@ -448,10 +469,39 @@ func main() {
 	if err := validateProxyUsageConfig(cfg); err != nil {
 		log.Fatalf("invalid proxy usage config: %v", err)
 	}
-	if cfg.NodeID == "" || cfg.Token == "" {
+	stateDir := agentStateDir(cfg)
+	if cfg.Token == "" || (cfg.NodeID == "" && stateDir == "") {
 		log.Fatal("node-id and token are required")
 	}
-	outboxDir, err := taskResultOutboxDir(cfg)
+	// The outbox is keyed by the enrollment node ID, not the canonical one,
+	// so results journaled before a rekey are still found after a restart.
+	enrollCfg := cfg
+	cfg.NodeID = startupNodeID(cfg.NodeID, stateDir)
+	if cfg.NodeID == "" {
+		log.Fatal("node-id and token are required")
+	}
+	if enrollCfg.NodeID == "" {
+		enrollCfg.NodeID = cfg.NodeID
+	}
+	persistedFallbacks, err := loadFallbackServers(stateDir)
+	if err != nil {
+		log.Printf("warning: ignoring persisted fallback control-plane URLs: %v", err)
+	}
+	cfg.planes = newControlPlanes(cfg.Server, splitComma(cfg.FallbackServers), persistedFallbacks, stateDir, cfg.AllowInsecureHTTP)
+	if fallbacks := cfg.planes.servers()[1:]; len(fallbacks) > 0 {
+		log.Printf("control plane: primary %s, fallbacks %s", cfg.Server, strings.Join(fallbacks, ", "))
+	}
+	if stateDir != "" {
+		if key, created, err := sealkey.LoadOrCreate(stateDir); err != nil {
+			log.Printf("warning: seal key unavailable, sealed secrets cannot reach this node: %v", err)
+		} else {
+			cfg.SealPublicKey = key.PublicKey()
+			if created {
+				log.Printf("seal key created: %s", filepath.Join(stateDir, sealkey.FileName))
+			}
+		}
+	}
+	outboxDir, err := taskResultOutboxDir(enrollCfg)
 	if err != nil {
 		log.Fatalf("task result outbox path failed: %v", err)
 	}
@@ -522,11 +572,15 @@ func main() {
 	sbCaps := newSingBoxCapsProbe()
 	sbCaps.refresh(&cfg)
 	beat.setConfig(cfg)
-	if err := health.run(stepHello, func() error {
-		return postAgentJSON(cfg, "/api/agent/hello", helloPayload(cfg), nil)
-	}); err != nil {
-		log.Fatalf("hello failed: %v", err)
-	}
+	// KI-12: a control plane that is down at boot no longer kills the agent.
+	// Hello rotates across the primary and the fallbacks with a jittered
+	// backoff until one takes it; the startup phases keep the default signal
+	// action, so SIGTERM still ends the wait at once.
+	helloWithFailover(&cfg, cfg.planes, health, sendHello, func(d time.Duration) bool {
+		time.Sleep(d)
+		return true
+	})
+	beat.setConfig(cfg)
 	if err := writeHealthMarker(version); err != nil {
 		log.Printf("warning: health marker not written, an update guard will restore the previous binary: %v", err)
 	}
@@ -540,13 +594,28 @@ func main() {
 	if agentCfg, err := fetchAgentConfig(cfg); err != nil {
 		debugf(cfg, "agent config fetch failed: %v", err)
 	} else {
+		prevID := cfg.NodeID
 		applyAgentConfig(&cfg, agentCfg)
+		cfg.Prefetch.SetEndpoint(cfg.Server, cfg.NodeID)
 		cfg.Prefetch.Update(agentCfg.AgentUpdate)
+		if cfg.NodeID != prevID {
+			_ = sendHello(cfg)
+		}
 	}
 	beat.setConfig(cfg)
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
 	log.Printf("lattice-agent connected node=%s server=%s report_guard_reality=%v allow_exec=%v allow_root_exec=%v task_cgroup=%v task_work_root=%v allow_terminal=%v terminal_transport=%s debug=%v", cfg.NodeID, cfg.Server, cfg.ReportGuardReality, cfg.AllowExec, cfg.AllowRoot, cfg.taskCgroupConfig().Root != "", strings.TrimSpace(cfg.TaskWorkRoot) != "", cfg.AllowTerminal, cfg.TerminalTransport, cfg.Debug)
 	if cfg.SSHAlerts {
-		go watchSSHLogins(context.Background(), cfg)
+		// The heartbeat holds the latest config, so a login is reported to
+		// the control plane in use under the active node ID.
+		go watchSSHLogins(runCtx, beat.config)
+	}
+	if cfg.WGReresolveInterval > 0 && wgrefresh.Available(wgrefresh.DefaultInterface) {
+		if refresher, err := wgrefresh.New(wgrefresh.DefaultInterface); err == nil {
+			log.Printf("wireguard: re-resolving %s peers with DNS endpoints every %s", wgrefresh.DefaultInterface, cfg.WGReresolveInterval)
+			go refresher.Loop(runCtx, cfg.WGReresolveInterval)
+		}
 	}
 	// Created before the terminal loop because that loop owns the shared
 	// control socket, which is how a pushed trace policy reaches the collector.
@@ -556,12 +625,14 @@ func main() {
 	// beats at once instead of waiting up to one interval.
 	traceCollector.setOnStateChange(beat.nudgeNow)
 	beat.setTraceStatus(traceCollector.Status)
+	var terminals *terminalManager
 	if cfg.AllowTerminal {
 		// The control socket is shared, so a pushed trace policy arrives here.
 		// It is the same path the poll takes, just without the wait.
-		go runTerminalLoop(context.Background(), cfg, func(ctx context.Context, tc model.TraceAgentConfig) {
+		terminals = newTerminalManager(cfg, func(ctx context.Context, tc model.TraceAgentConfig) {
 			traceCollector.applyConfig(ctx, tc)
 		})
+		go terminals.run(runCtx)
 	}
 
 	runner := taskexec.Runner{
@@ -581,7 +652,7 @@ func main() {
 	beat.monitorStats = monitors.results.stats
 	// The heartbeat beats on its own from here on, so the work loop below no
 	// longer carries it.
-	beat.start(context.Background())
+	beat.start(runCtx)
 	logTailers := newLogTailManager(cfg)
 	statsDiscovery := newSingBoxStatsDiscovery()
 	var factSched *collect.Scheduler
@@ -606,6 +677,48 @@ func main() {
 			return true
 		}
 	}
+	// backoffWait adds the rotation's jittered backoff once every control
+	// plane has failed in a row; false means shutdown was requested.
+	backoffWait := func(d time.Duration) bool {
+		if d <= 0 {
+			return true
+		}
+		health.waiting()
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		}
+	}
+	// endpointChanged hands a new server or node ID to the parts that hold
+	// their own copy of the config, and re-sends hello to a server the agent
+	// has just moved to. The trace pipeline captured both at start, so it
+	// is stopped and the next reconcile starts it against the new endpoint;
+	// the fact scheduler stamps batches with the node ID, so it is rebuilt.
+	endpointChanged := func(prevServer, prevNodeID string) {
+		if cfg.Server == prevServer && cfg.NodeID == prevNodeID {
+			return
+		}
+		cfg.Prefetch.SetEndpoint(cfg.Server, cfg.NodeID)
+		if terminals != nil {
+			terminals.setConfig(cfg)
+		}
+		traceCollector.resetEndpoint(cfg)
+		if factSched != nil && cfg.NodeID != prevNodeID {
+			factSched = buildFactScheduler(cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets)
+		}
+		if cfg.Server != prevServer {
+			if err := health.run(stepHello, func() error { return sendHello(cfg) }); err != nil {
+				log.Printf("hello to %s failed: %v", cfg.Server, err)
+			}
+		}
+		beat.setConfig(cfg)
+		monitors.setConfig(cfg)
+		logTailers.setConfig(cfg)
+	}
 	for {
 		health.cycleStart()
 		// Recovery reads and rewrites the same journals the running task owns,
@@ -625,13 +738,15 @@ func main() {
 			}
 			health.clearLinechainBlocked()
 		}
-		_ = health.run(stepConfig, func() error {
+		prevServer, prevNodeID := cfg.Server, cfg.NodeID
+		configErr := health.run(stepConfig, func() error {
 			agentCfg, err := fetchAgentConfig(cfg)
 			if err != nil {
 				debugf(cfg, "agent config fetch failed: %v", err)
 				return err
 			}
 			applyAgentConfig(&cfg, agentCfg)
+			cfg.Prefetch.SetEndpoint(cfg.Server, cfg.NodeID)
 			// The agent update prefetch (design 31, S4); nil from a server
 			// that predates it, which leaves everything on disk alone.
 			cfg.Prefetch.Update(agentCfg.AgentUpdate)
@@ -639,6 +754,20 @@ func main() {
 			logTailers.setConfig(cfg)
 			return nil
 		})
+		// The config fetch is the cycle's probe of the control plane: when it
+		// failed for want of a server, the rest of the cycle would only fail
+		// the same way, so the agent moves to the next URL and, once every
+		// URL has failed in a row, waits a jittered backoff.
+		nextServer, extraWait := cfg.planes.afterCycle(configErr, time.Now(), selfcheckControlPlane)
+		cfg.Server = nextServer
+		endpointChanged(prevServer, prevNodeID)
+		if !controlPlaneAnswered(configErr) {
+			health.cycleEnd()
+			if !backoffWait(extraWait) || !wait() {
+				break
+			}
+			continue
+		}
 		_ = health.run(stepIPRefresh, func() error {
 			refreshIPs(&cfg)
 			return nil
@@ -718,6 +847,7 @@ func main() {
 	}
 	log.Printf("lattice-agent stopping: shutdown signal received")
 	_ = sdNotify("STOPPING=1")
+	cancelRun()
 	worker.shutdown(taskShutdownGrace, taskShutdownReportGrace)
 	cfg.Prefetch.Close()
 	stopMonitorFlush()
@@ -957,6 +1087,10 @@ func applyAgentConfig(cfg *agentConfig, remote model.AgentConfig) {
 		cfg.LatticeIdentityUUID = identity
 		log.Printf("lattice-agent identity updated: lattice_identity_uuid=%s", identity)
 	}
+	adoptCanonicalNodeID(cfg, remote.CanonicalNodeID)
+	if cfg.planes != nil {
+		cfg.planes.applyPushed(remote.FallbackServers)
+	}
 
 	applyIPConfigOverride(cfg, remote.IPConfig)
 
@@ -1050,9 +1184,13 @@ func (cfg agentConfig) beaconFacts() model.BeaconFacts {
 // helloPayload builds the hello body. probe_methods and probe_refusals
 // (design 29 D11) say which monitor kinds this host lets the agent run;
 // beacon (D12) is the state of the beacon responder.
+func sendHello(cfg agentConfig) error {
+	return postAgentJSON(cfg, "/api/agent/hello", helloPayload(cfg), nil)
+}
+
 func helloPayload(cfg agentConfig) map[string]any {
 	probeMethods, probeRefusals := probeFacts()
-	return map[string]any{
+	payload := map[string]any{
 		"version":              version,
 		"compatibility":        compatibilityPayload(),
 		"capabilities":         payloadCapabilities(cfg),
@@ -1068,6 +1206,17 @@ func helloPayload(cfg agentConfig) map[string]any {
 		"wireguard_endpoint":   cfg.WGEndpoint,
 		"wireguard_port":       cfg.WGPort,
 		"host_facts":           hostfacts.Collect(),
+	}
+	addSealPublicKey(payload, cfg)
+	return payload
+}
+
+// addSealPublicKey puts "seal_public_key" on hello and heartbeat bodies
+// while the node has a seal key. Older servers decode leniently and ignore
+// it.
+func addSealPublicKey(payload map[string]any, cfg agentConfig) {
+	if cfg.SealPublicKey != "" {
+		payload["seal_public_key"] = cfg.SealPublicKey
 	}
 }
 
@@ -1126,6 +1275,7 @@ func metricsPayload(cfg agentConfig) map[string]any {
 			payload["prefetch"] = f
 		}
 	}
+	addSealPublicKey(payload, cfg)
 	return payload
 }
 
@@ -2692,9 +2842,10 @@ func isLoopbackHost(host string) bool {
 }
 
 // watchSSHLogins streams sshd accepted-login lines from journald (preferred) or
-// auth.log and reports each as an ssh_login event. It restarts the source if it
-// ends. Requires read access to the logs (typically root).
-func watchSSHLogins(ctx context.Context, cfg agentConfig) {
+// auth.log and reports each as an ssh_login event with the config current
+// returns at that moment. It restarts the source if it ends. Requires read
+// access to the logs (typically root).
+func watchSSHLogins(ctx context.Context, current func() agentConfig) {
 	for ctx.Err() == nil {
 		cmd := sshLogCommand(ctx)
 		if cmd == nil {
@@ -2712,7 +2863,7 @@ func watchSSHLogins(ctx context.Context, cfg agentConfig) {
 			time.Sleep(5 * time.Second)
 			continue
 		}
-		_ = sshwatch.Stream(ctx, stdout, func(ev sshwatch.LoginEvent) { reportSSHLogin(cfg, ev) })
+		_ = sshwatch.Stream(ctx, stdout, func(ev sshwatch.LoginEvent) { reportSSHLogin(current(), ev) })
 		_ = cmd.Wait()
 		if ctx.Err() != nil {
 			return

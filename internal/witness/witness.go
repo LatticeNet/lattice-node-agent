@@ -3,6 +3,7 @@ package witness
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -13,9 +14,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
 )
 
 const (
@@ -33,6 +37,13 @@ type Prober interface {
 	Health(ctx context.Context, rawURL string) (bool, string)
 	// Reachable reports whether any reference gave any HTTP answer.
 	Reachable(ctx context.Context, rawURLs []string) bool
+}
+
+// LeaseProber is a Prober that also returns the maintenance lease the
+// control plane's answer carried, if any. The witness uses it when its
+// prober has it.
+type LeaseProber interface {
+	HealthLease(ctx context.Context, rawURL string) (bool, string, *model.WitnessMaintenanceLease)
 }
 
 // Pusher sends one Bark message.
@@ -62,6 +73,12 @@ type Witness struct {
 	// pushFailLogged is the push kind and failure last logged, so a push that
 	// keeps failing during a long outage logs once, not at every check.
 	pushFailLogged string
+	// leaseKey verifies maintenance leases; nil ignores every lease.
+	// leaseFile is the local lease file. leaseLogged is the last lease
+	// message logged, so one lease or one bad file logs once.
+	leaseKey    ed25519.PublicKey
+	leaseFile   string
+	leaseLogged string
 }
 
 // New builds a witness around a loaded state. A nil prober or pusher uses
@@ -86,7 +103,11 @@ func New(cfg Config, configSHA string, state State, prober Prober, pusher Pusher
 	// is ever taken from it.
 	start := now()
 	mono := func() time.Duration { return now().Sub(start) }
-	w := &Witness{cfg: cfg, configSHA: configSHA, state: state, prober: prober, pusher: pusher, now: now, mono: mono, save: save, logf: log.Printf}
+	w := &Witness{cfg: cfg, configSHA: configSHA, state: state, prober: prober, pusher: pusher, now: now, mono: mono, save: save, logf: log.Printf, leaseFile: cfg.Lease()}
+	if cfg.LeasePublicKey != "" {
+		// Validate refused a malformed key, so this cannot fail here.
+		w.leaseKey, _ = ParseLeasePublicKey(cfg.LeasePublicKey)
+	}
 	w.state.adopt(cfg, configSHA, w.clock())
 	w.lastPhase = w.state.Phase
 	return w
@@ -111,7 +132,8 @@ func (w *Witness) Tick(ctx context.Context) {
 	now, mono := w.clock(), w.mono()
 	step, gap := sinceLastCheck(w.state.LastCheckAt, now, mono-w.lastMono, w.checked, w.cfg.maxGap())
 	w.lastMono, w.checked = mono, true
-	if p := w.state.observe(w.cfg, now, step, gap, res); p != nil {
+	lease := w.activeLease(now, res.Lease)
+	if p := w.state.observe(w.cfg, now, step, gap, res, lease); p != nil {
 		kind := w.pusher.Push(ctx, w.cfg, *p)
 		if ctx.Err() != nil {
 			// Whether the push arrived is unknown. The check itself stands;
@@ -137,6 +159,61 @@ func (w *Witness) Tick(ctx context.Context) {
 	}
 }
 
+// activeLease returns the verified maintenance lease that covers now, from
+// the control plane's answer, the local lease file or the state, and keeps
+// it in the state so a restart inside the window still honours it. Every
+// candidate is verified against the key at every check, so a state file
+// edited by hand gains nothing, and an expired lease is dropped at once.
+func (w *Witness) activeLease(now time.Time, fromHealth *model.WitnessMaintenanceLease) *model.WitnessMaintenanceLease {
+	if w.leaseKey == nil {
+		w.state.MaintenanceLease = nil
+		return nil
+	}
+	fromFile, err := readLeaseFile(w.leaseFile)
+	if err != nil {
+		w.logLease("witness: maintenance lease file ignored: " + err.Error())
+	}
+	var best *model.WitnessMaintenanceLease
+	for _, l := range []*model.WitnessMaintenanceLease{fromHealth, fromFile, w.state.MaintenanceLease} {
+		if l == nil {
+			continue
+		}
+		if err := VerifyLease(w.leaseKey, *l); err != nil {
+			w.logLease(fmt.Sprintf("witness: maintenance lease %q refused: %v", l.ID, err))
+			continue
+		}
+		if !now.Before(l.ExpiresAt) {
+			continue
+		}
+		if best == nil || l.ExpiresAt.After(best.ExpiresAt) {
+			best = l
+		}
+	}
+	if best == nil {
+		if w.state.MaintenanceLease != nil {
+			w.logLease(fmt.Sprintf("witness: maintenance lease %q ended; alerts resume", w.state.MaintenanceLease.ID))
+		}
+		w.state.MaintenanceLease = nil
+		return nil
+	}
+	kept := *best
+	w.state.MaintenanceLease = &kept
+	if !leaseActive(&kept, now) {
+		// Verified but not yet started: kept, not honoured.
+		return nil
+	}
+	w.logLease(fmt.Sprintf("witness: maintenance lease %q active until %s (%s)", kept.ID, clock(kept.ExpiresAt), kept.Reason))
+	return &kept
+}
+
+func (w *Witness) logLease(msg string) {
+	if msg == w.leaseLogged {
+		return
+	}
+	w.leaseLogged = msg
+	w.logf("%s", msg)
+}
+
 func describeCheck(res CheckResult) string {
 	switch {
 	case res.OK:
@@ -151,15 +228,24 @@ func describeCheck(res CheckResult) string {
 // check asks the control plane, and the references only when it failed.
 func (w *Witness) check(ctx context.Context) CheckResult {
 	hctx, cancel := context.WithTimeout(ctx, healthTimeout)
-	ok, detail := w.prober.Health(hctx, w.cfg.HealthURL)
+	var (
+		ok     bool
+		detail string
+		lease  *model.WitnessMaintenanceLease
+	)
+	if lp, has := w.prober.(LeaseProber); has && w.leaseKey != nil {
+		ok, detail, lease = lp.HealthLease(hctx, w.cfg.HealthURL)
+	} else {
+		ok, detail = w.prober.Health(hctx, w.cfg.HealthURL)
+	}
 	cancel()
 	if ok {
-		return CheckResult{OK: true}
+		return CheckResult{OK: true, Lease: lease}
 	}
 	rctx, cancel := context.WithTimeout(ctx, referenceTimeout)
 	up := w.prober.Reachable(rctx, w.cfg.ReferenceURLs)
 	cancel()
-	return CheckResult{Detail: detail, NetworkUp: up}
+	return CheckResult{Detail: detail, NetworkUp: up, Lease: lease}
 }
 
 // Run checks at once and then every interval until ctx ends, saving the
@@ -184,9 +270,23 @@ func (w *Witness) Run(ctx context.Context) {
 // ready to Run. A key file that cannot be read safely stops it here, not at
 // the first push during an outage.
 func Start(configPath string) (*Witness, error) {
+	return StartWithLeaseKey(configPath, "")
+}
+
+// StartWithLeaseKey is Start with a maintenance lease public key that
+// overrides the config's lease_pubkey (-witness-lease-pubkey). The override
+// is applied after the config's SHA-256 is taken, so the reported hash is
+// still that of the approved file.
+func StartWithLeaseKey(configPath, leasePublicKey string) (*Witness, error) {
 	cfg, sha, err := LoadConfig(configPath)
 	if err != nil {
 		return nil, err
+	}
+	if leasePublicKey = strings.TrimSpace(leasePublicKey); leasePublicKey != "" {
+		if _, err := ParseLeasePublicKey(leasePublicKey); err != nil {
+			return nil, err
+		}
+		cfg.LeasePublicKey = leasePublicKey
 	}
 	if _, err := ReadDeviceKey(cfg.BarkDeviceKeyFile); err != nil {
 		return nil, err
@@ -235,14 +335,25 @@ func NewHTTPProber() *HTTPProber {
 
 // Health implements Prober.
 func (p *HTTPProber) Health(ctx context.Context, rawURL string) (bool, string) {
-	status, err := get(ctx, p.health, rawURL)
+	ok, detail, _ := p.HealthLease(ctx, rawURL)
+	return ok, detail
+}
+
+// HealthLease implements LeaseProber: the lease rides the LeaseHeader or
+// the witness_lease field of a JSON body, on any answer.
+func (p *HTTPProber) HealthLease(ctx context.Context, rawURL string) (bool, string, *model.WitnessMaintenanceLease) {
+	status, header, body, err := getWithBody(ctx, p.health, rawURL)
 	if err != nil {
-		return false, classify(err)
+		return false, classify(err), nil
+	}
+	lease := decodeLeaseHeader(header.Get(LeaseHeader))
+	if lease == nil {
+		lease = decodeLeaseBody(body)
 	}
 	if status != http.StatusOK {
-		return false, fmt.Sprintf("http %d", status)
+		return false, fmt.Sprintf("http %d", status), lease
 	}
-	return true, ""
+	return true, "", lease
 }
 
 // Reachable implements Prober: every reference is asked at once and the
@@ -270,18 +381,25 @@ func (p *HTTPProber) Reachable(ctx context.Context, rawURLs []string) bool {
 }
 
 func get(ctx context.Context, client *http.Client, rawURL string) (int, error) {
+	status, _, _, err := getWithBody(ctx, client, rawURL)
+	return status, err
+}
+
+// getWithBody returns the status, the headers and at most maxBodyRead bytes
+// of the body.
+func getWithBody(ctx context.Context, client *http.Client, rawURL string) (int, http.Header, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
 	req.Header.Set("User-Agent", "lattice-witness/1")
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyRead))
-	return resp.StatusCode, nil
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyRead))
+	return resp.StatusCode, resp.Header, body, nil
 }
 
 // classify turns a transport error into a fixed reason. Raw error text is

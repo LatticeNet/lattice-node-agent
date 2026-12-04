@@ -31,7 +31,11 @@ const (
 )
 
 type terminalManager struct {
+	// cfg is read through config(): the main loop replaces it when the agent
+	// moves to a fallback control plane or adopts its canonical node ID.
+	cfgMu            sync.Mutex
 	cfg              agentConfig
+	controlCancel    context.CancelFunc
 	mu               sync.Mutex
 	active           map[string]struct{}
 	controlConnected atomic.Bool
@@ -41,8 +45,36 @@ type terminalManager struct {
 	onTraceConfig func(context.Context, model.TraceAgentConfig)
 }
 
-func runTerminalLoop(ctx context.Context, cfg agentConfig, onTraceConfig func(context.Context, model.TraceAgentConfig)) {
-	manager := &terminalManager{cfg: cfg, active: map[string]struct{}{}, onTraceConfig: onTraceConfig}
+// newTerminalManager builds the terminal manager; run starts its loops.
+func newTerminalManager(cfg agentConfig, onTraceConfig func(context.Context, model.TraceAgentConfig)) *terminalManager {
+	return &terminalManager{cfg: cfg, active: map[string]struct{}{}, onTraceConfig: onTraceConfig}
+}
+
+func (m *terminalManager) config() agentConfig {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	return m.cfg
+}
+
+// setConfig hands the manager the server and node ID later polls, control
+// connections and sessions use. Running sessions keep their own copy; an
+// open control stream is cancelled so it immediately reconnects to the new
+// server or canonical node ID.
+func (m *terminalManager) setConfig(cfg agentConfig) {
+	m.cfgMu.Lock()
+	endpointChanged := m.cfg.Server != cfg.Server || m.cfg.NodeID != cfg.NodeID
+	m.cfg = cfg
+	cancel := m.controlCancel
+	m.cfgMu.Unlock()
+	if endpointChanged && cancel != nil {
+		cancel()
+	}
+}
+
+// run polls for terminal sessions while the control socket is down and
+// keeps the control socket connected, until ctx ends.
+func (m *terminalManager) run(ctx context.Context) {
+	manager := m
 	go manager.runControlLoop(ctx)
 	ticker := time.NewTicker(terminalPollInterval)
 	defer ticker.Stop()
@@ -52,7 +84,7 @@ func runTerminalLoop(ctx context.Context, cfg agentConfig, onTraceConfig func(co
 				log.Printf("terminal poll error: %v", err)
 			}
 		} else {
-			debugf(cfg, "terminal control stream connected; skipping fallback poll")
+			debugf(manager.config(), "terminal control stream connected; skipping fallback poll")
 		}
 		select {
 		case <-ctx.Done():
@@ -70,7 +102,7 @@ func (m *terminalManager) startSession(ctx context.Context, session model.Termin
 	}
 	m.active[session.ID] = struct{}{}
 	m.mu.Unlock()
-	runner := &terminalRunner{cfg: m.cfg, session: session}
+	runner := &terminalRunner{cfg: m.config(), session: session}
 	go func() {
 		defer m.remove(session.ID)
 		runner.run(ctx)
@@ -82,8 +114,9 @@ func (m *terminalManager) poll(ctx context.Context) error {
 	var body struct {
 		Sessions []model.TerminalSession `json:"sessions"`
 	}
-	path := "/api/agent/terminal/sessions?node_id=" + url.QueryEscape(m.cfg.NodeID)
-	if err := getAgentJSON(m.cfg, path, &body); err != nil {
+	cfg := m.config()
+	path := "/api/agent/terminal/sessions?node_id=" + url.QueryEscape(cfg.NodeID)
+	if err := getAgentJSON(cfg, path, &body); err != nil {
 		return err
 	}
 	for _, session := range body.Sessions {
@@ -104,7 +137,7 @@ func (m *terminalManager) setControlConnected(connected bool) {
 
 func (m *terminalManager) logControlError(err error) {
 	if err != nil {
-		debugf(m.cfg, "terminal control stream error: %v", err)
+		debugf(m.config(), "terminal control stream error: %v", err)
 	}
 }
 

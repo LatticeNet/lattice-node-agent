@@ -173,6 +173,54 @@ do
     exit 1
   fi
 done
+# Edge init systems: OpenWrt's procd gets an rc.common service that respawns
+# without limit and keeps the token out of the command line (it names only
+# the env file), BusyBox systems without install(1) still get the binary, and
+# every manager has status and restart helpers.
+for expected in \
+  'if [ -x /sbin/procd ] && [ -f /etc/rc.common ]; then echo procd; return; fi' \
+  '#!/bin/sh /etc/rc.common' \
+  'USE_PROCD=1' \
+  'procd_set_param respawn 3600 10 0' \
+  'procd_set_param command /bin/sh -c' \
+  '"$procd_path" enable' \
+  'cp "$1" "$2.new" && chmod 0755 "$2.new" && mv -f "$2.new" "$2"' \
+  'install_binary "$tmp_dir/$artifact" "$bin_path"' \
+  '--status) action="status" ;;' \
+  '--restart) action="restart" ;;' \
+  'svc_status()' \
+  'svc_restart()' \
+  'procd)   "$procd_path" restart ;;' \
+  'openrc)  rc-service "$service_name" restart ;;' \
+  'systemd) systemctl restart "$service_name" ;;' \
+  'launchctl kickstart -k "system/$plist_label"'
+do
+  if ! grep -Fq -- "$expected" "$ROOT/scripts/install.sh"; then
+    echo "installer edge init contract missing: $expected" >&2
+    exit 1
+  fi
+done
+if grep -Fq 'procd_set_param env LATTICE_NODE_TOKEN' "$ROOT/scripts/install.sh"; then
+  echo "procd service must read the token from the env file, not carry it in the init script" >&2
+  exit 1
+fi
+
+# Control-plane fallbacks and the WireGuard re-resolve interval are node
+# settings: carried through sudo, kept across a reinstall, and written for
+# both the env file and launchd.
+for expected in \
+  'LATTICE_FALLBACK_SERVERS="${LATTICE_FALLBACK_SERVERS:-}"' \
+  'LATTICE_FALLBACK_SERVERS LATTICE_WG_RERESOLVE_INTERVAL' \
+  'LATTICE_FALLBACK_SERVERS=$(quote_env "${LATTICE_FALLBACK_SERVERS:-}")' \
+  'LATTICE_WG_RERESOLVE_INTERVAL=$(quote_env "${LATTICE_WG_RERESOLVE_INTERVAL:-}")' \
+  '<key>LATTICE_FALLBACK_SERVERS</key>' \
+  '<key>LATTICE_WG_RERESOLVE_INTERVAL</key>'
+do
+  if ! grep -Fq -- "$expected" "$ROOT/scripts/install.sh"; then
+    echo "installer resilience contract missing: $expected" >&2
+    exit 1
+  fi
+done
 for forbidden in 'Type=notify' 'WatchdogSec='; do
   if grep -Fq -- "$forbidden" "$ROOT/scripts/install.sh"; then
     echo "installer must not write $forbidden: an older binary under it is killed at start or by the watchdog" >&2
@@ -364,6 +412,36 @@ do
     exit 1
   fi
 done
+
+# --status and --restart dispatch to the service manager and touch nothing
+# else: no download, no env file rewrite.
+STATUS_LOG="$DARWIN_TMP/status.log"
+cat >"$DARWIN_BIN/launchctl" <<'SH'
+#!/usr/bin/env sh
+printf 'launchctl %s\n' "$*" >>"$LAUNCHCTL_CALLS"
+exit 0
+SH
+chmod +x "$DARWIN_BIN/launchctl"
+for helper in status restart; do
+  : >"$STATUS_LOG.calls"
+  if ! PATH="$DARWIN_BIN:/usr/bin:/bin" LAUNCHCTL_CALLS="$STATUS_LOG.calls" \
+    LATTICE_HOME="$DARWIN_HOME" LATTICE_AGENT_PLIST="$DARWIN_PLIST" \
+    "$INSTALL_SH" "$ROOT/scripts/install.sh" --$helper >"$STATUS_LOG" 2>&1; then
+    echo "installer --$helper failed" >&2
+    cat "$STATUS_LOG" >&2
+    exit 1
+  fi
+  case "$helper" in
+    status) want='launchctl print system/net.lattice.agent' ;;
+    restart) want='launchctl kickstart -k system/net.lattice.agent' ;;
+  esac
+  if ! grep -Fq "$want" "$STATUS_LOG.calls"; then
+    echo "installer --$helper did not run: $want" >&2
+    cat "$STATUS_LOG.calls" >&2
+    exit 1
+  fi
+done
+printf '#!/usr/bin/env sh\nexit 0\n' >"$DARWIN_BIN/launchctl"
 
 # ---- ordered sources and rendered digests (design 31 S6) -------------------
 # A darwin/arm64 install against one fake downloader that serves fixtures by

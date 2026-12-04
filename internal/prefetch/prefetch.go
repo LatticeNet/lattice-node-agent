@@ -170,7 +170,9 @@ func ScriptDir(installPath, executable string) (string, bool) {
 }
 
 // Options configures a Prefetcher. Server, NodeID and Token are the agent's
-// own enrollment; nothing the server sends can change where a request goes.
+// own enrollment. Only SetEndpoint changes Server and NodeID afterwards: the
+// agent calls it when it moves to a validated fallback control plane or
+// adopts its canonical node ID; nothing in an update config can.
 type Options struct {
 	Server, NodeID, Token string
 	// Executable is the running agent's path as the update script reads it:
@@ -226,6 +228,8 @@ type Prefetcher struct {
 	// last checked complete, so it is not hashed again on every update.
 	verified fileStamp
 	progress atomic.Int64
+	// server and nodeID are where downloads go; see SetEndpoint.
+	server, nodeID string
 }
 
 type fetchRun struct {
@@ -273,7 +277,9 @@ func New(opts Options) *Prefetcher {
 		transport = base
 	}
 	return &Prefetcher{
-		opts: opts,
+		opts:   opts,
+		server: opts.Server,
+		nodeID: opts.NodeID,
 		client: &http.Client{
 			Transport: transport,
 			// The node credential goes to the enrolled server and nowhere
@@ -281,6 +287,21 @@ func New(opts Options) *Prefetcher {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+}
+
+// SetEndpoint points later downloads at server as nodeID. A download in
+// flight finishes against the endpoint it started with.
+func (p *Prefetcher) SetEndpoint(server, nodeID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.server = strings.TrimRight(server, "/")
+	p.nodeID = nodeID
+}
+
+func (p *Prefetcher) endpoint() (string, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.server, p.nodeID
 }
 
 // Update applies one config pull. nil means the server sent no agent_update
@@ -621,7 +642,8 @@ func (p *Prefetcher) attempt(ctx context.Context, t model.AgentUpdatePrefetch, p
 func (p *Prefetcher) download(ctx context.Context, f *os.File, t model.AgentUpdatePrefetch, have int64) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	target := p.opts.Server + RoutePrefix + objectPath(t) + "?node_id=" + url.QueryEscape(p.opts.NodeID)
+	server, nodeID := p.endpoint()
+	target := server + RoutePrefix + objectPath(t) + "?node_id=" + url.QueryEscape(nodeID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return have, err
