@@ -140,7 +140,7 @@ func TestWitnessCheckValidatesWithoutPrintingTheKey(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := runWitnessMode(cfgPath, true, &out); err == nil {
+	if err := runWitnessMode(cfgPath, "", true, &out); err == nil {
 		t.Fatal("a world-readable key file passed the check")
 	} else if strings.Contains(err.Error(), key) {
 		t.Fatalf("check error carried the key: %v", err)
@@ -149,7 +149,7 @@ func TestWitnessCheckValidatesWithoutPrintingTheKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err := runWitnessMode(cfgPath, true, &out); err != nil {
+	if err := runWitnessMode(cfgPath, "", true, &out); err != nil {
 		t.Fatalf("check: %v", err)
 	}
 	summary := out.String()
@@ -162,7 +162,7 @@ func TestWitnessCheckValidatesWithoutPrintingTheKey(t *testing.T) {
 	if _, err := os.Stat(cfg.StateFile); err == nil {
 		t.Fatal("the check wrote a state file; it must only validate")
 	}
-	if err := runWitnessMode("", true, &out); err == nil {
+	if err := runWitnessMode("", "", true, &out); err == nil {
 		t.Fatal("an empty config path was accepted")
 	}
 }

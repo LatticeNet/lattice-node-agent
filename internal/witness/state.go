@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
 )
 
 // StateVersion is the version of the state document.
@@ -28,6 +30,9 @@ const (
 const (
 	PushDown     = "down"
 	PushRecovery = "recovery"
+	// PushMaintenance is the passive notice an active maintenance lease
+	// sends in place of the down push, once per lease.
+	PushMaintenance = "maintenance"
 )
 
 // State is the witness's whole memory. It is written after every check, so
@@ -79,6 +84,14 @@ type State struct {
 	LastPushOK    bool      `json:"last_push_ok"`
 	LastPushError string    `json:"last_push_error,omitempty"`
 	Pushes        int       `json:"pushes,omitempty"`
+
+	// MaintenanceLease is the latest verified maintenance lease that has not
+	// expired. It is kept so a witness restarted inside the window keeps
+	// honouring it, and is checked against the key again at every check.
+	MaintenanceLease *model.WitnessMaintenanceLease `json:"maintenance_lease,omitempty"`
+	// MaintenanceNoticeLeaseID is the lease whose passive notice was
+	// delivered, so a lease sends at most one.
+	MaintenanceNoticeLeaseID string `json:"maintenance_notice_lease_id,omitempty"`
 }
 
 // CheckResult is one check: did the control plane answer, and, when it did
@@ -91,6 +104,9 @@ type CheckResult struct {
 	// NetworkUp is meaningful only when OK is false: whether any reference
 	// answered.
 	NetworkUp bool
+	// Lease is a maintenance lease the control plane's answer carried, not
+	// yet verified.
+	Lease *model.WitnessMaintenanceLease
 }
 
 // Push is a message the witness owes.
@@ -99,6 +115,8 @@ type Push struct {
 	Title string
 	Body  string
 	Level string
+	// LeaseID names the lease a maintenance notice is for.
+	LeaseID string
 }
 
 // sinceLastCheck is the time since the previous check and whether that gap
@@ -127,8 +145,11 @@ func sinceLastCheck(prev, now time.Time, mono time.Duration, inProcess bool, max
 // if any. now is the wall time, recorded for display; step is the time since
 // the previous check and gap whether that time breaks the runs, both from
 // sinceLastCheck. It is pure: the caller sends the push and reports the
-// outcome with pushed.
-func (s *State) observe(cfg Config, now time.Time, step time.Duration, gap bool, res CheckResult) *Push {
+// outcome with pushed. lease is the verified maintenance lease active at
+// now, or nil: while it is set a run past its hold owes the lease's one
+// passive notice instead of the down push, and the first check after it
+// expires owes the down push as usual.
+func (s *State) observe(cfg Config, now time.Time, step time.Duration, gap bool, res CheckResult, lease *model.WitnessMaintenanceLease) *Push {
 	s.LastCheckAt = now
 	s.LastCheckOK = res.OK
 	s.LastCheckDetail = res.Detail
@@ -203,6 +224,12 @@ func (s *State) observe(cfg Config, now time.Time, step time.Duration, gap bool,
 	}
 	s.Phase = PhaseFailing
 	if s.ConsecutiveFailures >= 2 && s.FailingFor >= cfg.Hold() && !backFromNetworkDown {
+		if lease != nil {
+			if s.MaintenanceNoticeLeaseID == lease.ID {
+				return nil
+			}
+			return maintenancePush(cfg, s, lease)
+		}
 		return downPush(cfg, s)
 	}
 	return nil
@@ -220,6 +247,8 @@ func (s *State) pushed(p *Push, now time.Time, errKind string) {
 	}
 	s.Pushes++
 	switch p.Kind {
+	case PushMaintenance:
+		s.MaintenanceNoticeLeaseID = p.LeaseID
 	case PushDown:
 		s.Alerted = true
 		s.AlertedAt = now
@@ -294,9 +323,11 @@ func (s *State) adopt(cfg Config, configSHA string, now time.Time) {
 	if s.Version != StateVersion || s.ConfigSHA256 != configSHA {
 		alerted, alertedAt, downSince, outageFor := s.Alerted, s.AlertedAt, s.DownSince, s.OutageFor
 		lastPushAt, lastPushKind, lastPushOK, lastPushErr, pushes := s.LastPushAt, s.LastPushKind, s.LastPushOK, s.LastPushError, s.Pushes
+		lease, noticeLease := s.MaintenanceLease, s.MaintenanceNoticeLeaseID
 		*s = State{
 			Alerted: alerted, AlertedAt: alertedAt, DownSince: downSince, OutageFor: outageFor,
 			LastPushAt: lastPushAt, LastPushKind: lastPushKind, LastPushOK: lastPushOK, LastPushError: lastPushErr, Pushes: pushes,
+			MaintenanceLease: lease, MaintenanceNoticeLeaseID: noticeLease,
 		}
 	}
 	s.Version = StateVersion

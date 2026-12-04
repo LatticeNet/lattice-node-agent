@@ -1,10 +1,11 @@
 #!/bin/sh
 # Lattice node-agent installer.
 #
-# Cross-platform (Linux systemd/openrc, macOS launchd, FreeBSD best-effort).
+# Cross-platform (Linux systemd/openrc/procd, macOS launchd, FreeBSD best-effort).
 # Everything lives under /opt/lattice (binary, env file, state); nothing is
 # scattered into system paths. Idempotent: a re-run upgrades in place. Supports
-# `--uninstall`. The enrollment token is kept OUT of the process argv (it is read
+# `--uninstall`, and `--status` / `--restart` for the installed service. The
+# enrollment token is kept OUT of the process argv (it is read
 # from the 0600 env file / launchd plist), so it never shows up in `ps`; the
 # sudo re-exec hands it over in a 0600 file, not on sudo's command line.
 set -eu
@@ -29,13 +30,17 @@ input_node_id="$node_id"
 for a in "$@"; do
   case "$a" in
     --uninstall) action="uninstall" ;;
+    --status) action="status" ;;
+    --restart) action="restart" ;;
     --help|-h)
-      echo "Usage: install.sh [--uninstall]"
+      echo "Usage: install.sh [--uninstall | --status | --restart]"
       echo "Env: LATTICE_SERVER, LATTICE_NODE_ID, LATTICE_NODE_TOKEN (required for install)"
       echo "     LATTICE_HOME (default /opt/lattice), LATTICE_AGENT_VERSION (default latest)"
       echo "     LATTICE_AGENT_RUN_USER / LATTICE_AGENT_RUN_GROUP for optional non-root systemd service"
       echo "     LATTICE_AGENT_SOURCES (\"m=<mirror base> r=<release base> ...\", tried in order)"
       echo "     LATTICE_AGENT_SHA256 (\"os/arch=<sha256> ...\"; mirrors are used only with it)"
+      echo "     LATTICE_FALLBACK_SERVERS (comma-separated fallback control-plane URLs)"
+      echo "Service managers: systemd, OpenRC, procd (OpenWrt), launchd (macOS)"
       exit 0 ;;
   esac
 done
@@ -44,6 +49,11 @@ done
 log()  { echo "  ▸ $*"; }
 ok()   { echo "  ✓ $*"; }
 die()  { echo "lattice-agent: $*" >&2; exit 1; }
+
+case "$service_name" in
+  ""|.*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*)
+    die "LATTICE_AGENT_SERVICE contains invalid characters: $service_name" ;;
+esac
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---- OS / arch detection (borrows nezha's broad matching) -------------------
@@ -62,6 +72,7 @@ esac
 
 unit_path="${LATTICE_AGENT_UNIT:-/etc/systemd/system/${service_name}.service}"
 openrc_path="/etc/init.d/${service_name}"
+procd_path="/etc/init.d/${service_name}"
 plist_label="net.lattice.agent"
 plist_path="${LATTICE_AGENT_PLIST:-/Library/LaunchDaemons/${plist_label}.plist}"
 
@@ -131,6 +142,7 @@ if [ "$(id -u)" -ne 0 ]; then
       LATTICE_PROXY_USAGE_FILE="${LATTICE_PROXY_USAGE_FILE:-}" LATTICE_PROXY_USAGE_URL="${LATTICE_PROXY_USAGE_URL:-}" \
       LATTICE_PROXY_USAGE_XRAY_API="${LATTICE_PROXY_USAGE_XRAY_API:-}" LATTICE_PROXY_USAGE_XRAY_BIN="${LATTICE_PROXY_USAGE_XRAY_BIN:-}" \
       LATTICE_PROXY_USAGE_XRAY_PATTERN="${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}" \
+      LATTICE_FALLBACK_SERVERS="${LATTICE_FALLBACK_SERVERS:-}" LATTICE_WG_RERESOLVE_INTERVAL="${LATTICE_WG_RERESOLVE_INTERVAL:-}" \
       sh "$0" "$@" || sudo_rc=$?
     [ -z "$token_dir" ] || rm -rf "$token_dir"
     exit "$sudo_rc"
@@ -274,7 +286,8 @@ load_existing_config() {
     LATTICE_IP_RESOLVERS LATTICE_IP_SCRIPT LATTICE_PUBLIC_IP LATTICE_PUBLIC_IP6 \
     LATTICE_SSH_ALERTS LATTICE_LOG_PATH_ALLOW LATTICE_NO_LOG_TAIL LATTICE_SINGBOX_DISCOVER LATTICE_SINGBOX_BIN \
     LATTICE_PROXY_USAGE_FILE LATTICE_PROXY_USAGE_URL LATTICE_PROXY_USAGE_XRAY_API \
-    LATTICE_PROXY_USAGE_XRAY_BIN LATTICE_PROXY_USAGE_XRAY_PATTERN
+    LATTICE_PROXY_USAGE_XRAY_BIN LATTICE_PROXY_USAGE_XRAY_PATTERN \
+    LATTICE_FALLBACK_SERVERS LATTICE_WG_RERESOLVE_INTERVAL
   do
     eval "current=\${$key:-}"
     [ -z "$current" ] || continue
@@ -287,6 +300,7 @@ load_existing_config() {
 detect_systemd_install
 unit_path="${LATTICE_AGENT_UNIT:-/etc/systemd/system/${service_name}.service}"
 openrc_path="/etc/init.d/${service_name}"
+procd_path="/etc/init.d/${service_name}"
 load_existing_config
 run_user="${LATTICE_AGENT_RUN_USER:-$run_user}"
 run_group="${LATTICE_AGENT_RUN_GROUP:-$run_group}"
@@ -445,10 +459,13 @@ prepare_task_outbox_root() {
   chmod 0700 "$task_outbox_leaf" || die "cannot secure task outbox leaf=$task_outbox_leaf"
 }
 
-# ---- service helpers (systemd / openrc / launchd) --------------------------
+# ---- service helpers (systemd / openrc / procd / launchd) -----------------
+# procd is OpenWrt's init: PID 1 is /sbin/procd and services are
+# /etc/rc.common scripts with USE_PROCD=1.
 svc_kind() {
   if [ "$os" = "darwin" ]; then echo launchd; return; fi
   if have systemctl && [ -d /run/systemd/system ]; then echo systemd; return; fi
+  if [ -x /sbin/procd ] && [ -f /etc/rc.common ]; then echo procd; return; fi
   if have rc-service && have rc-update; then echo openrc; return; fi
   echo none
 }
@@ -457,9 +474,51 @@ svc_stop() {
   case "$(svc_kind)" in
     systemd) systemctl stop "$service_name" 2>/dev/null || true ;;
     openrc)  rc-service "$service_name" stop 2>/dev/null || true ;;
+    procd)   [ ! -x "$procd_path" ] || "$procd_path" stop 2>/dev/null || true ;;
     launchd) launchctl bootout system "$plist_path" 2>/dev/null || launchctl unload "$plist_path" 2>/dev/null || true ;;
   esac
 }
+
+svc_status() {
+  case "$(svc_kind)" in
+    systemd) systemctl --no-pager --lines=15 status "$service_name" ;;
+    openrc)  rc-service "$service_name" status ;;
+    procd)   "$procd_path" status 2>/dev/null || ubus call service list "{\"name\":\"$service_name\"}" ;;
+    launchd) launchctl print "system/$plist_label" 2>/dev/null || launchctl list "$plist_label" ;;
+    *) die "no supported service manager found (need systemd, openrc, procd, or launchd)" ;;
+  esac
+}
+
+svc_restart() {
+  case "$(svc_kind)" in
+    systemd) systemctl restart "$service_name" ;;
+    openrc)  rc-service "$service_name" restart ;;
+    procd)   "$procd_path" restart ;;
+    launchd) launchctl kickstart -k "system/$plist_label" 2>/dev/null || { launchctl bootout system "$plist_path" 2>/dev/null || true; launchctl bootstrap system "$plist_path"; } ;;
+    *) die "no supported service manager found (need systemd, openrc, procd, or launchd)" ;;
+  esac
+}
+
+# install_binary installs with mode 0755: through install(1) where there is
+# one, cp + chmod + mv on BusyBox systems (OpenWrt) that ship without it.
+install_binary() {
+  if have install; then
+    install -m 0755 "$1" "$2"
+  else
+    cp "$1" "$2.new" && chmod 0755 "$2.new" && mv -f "$2.new" "$2"
+  fi
+}
+
+# ---- status / restart --------------------------------------------------------
+if [ "$action" = "status" ]; then
+  svc_status
+  exit $?
+fi
+if [ "$action" = "restart" ]; then
+  svc_restart
+  ok "$service_name restarted ($(svc_kind))"
+  exit 0
+fi
 
 # ---- uninstall -------------------------------------------------------------
 if [ "$action" = "uninstall" ]; then
@@ -468,6 +527,7 @@ if [ "$action" = "uninstall" ]; then
   case "$(svc_kind)" in
     systemd) systemctl disable "$service_name" 2>/dev/null || true; rm -f "$unit_path" "/etc/systemd/system/${service_name}.service.d/10-lattice-keepalive.conf"; systemctl daemon-reload 2>/dev/null || true ;;
     openrc)  rc-update del "$service_name" 2>/dev/null || true; rm -f "$openrc_path" ;;
+    procd)   [ ! -x "$procd_path" ] || "$procd_path" disable 2>/dev/null || true; rm -f "$procd_path" ;;
     launchd) rm -f "$plist_path" ;;
   esac
   rm -f "$bin_path" "$env_path"
@@ -658,7 +718,6 @@ elif have shasum;   then sha256_file() { shasum -a 256 "$1" | awk '{ print $1 }'
 elif have sha256;   then sha256_file() { sha256 -q "$1"; }
 else die "need sha256sum, shasum, or sha256 to verify release checksums"; fi
 
-have install || die "missing required command: install"
 kind="$(svc_kind)"
 if [ -n "$run_user" ] && [ "$kind" != "systemd" ]; then
   die "LATTICE_AGENT_RUN_USER is supported only for systemd installs"
@@ -763,7 +822,7 @@ ok "checksum verified (sha256 $expected_sha)"
 
 # Upgrade in place: stop a running instance before replacing the binary.
 svc_stop
-install -m 0755 "$tmp_dir/$artifact" "$bin_path"
+install_binary "$tmp_dir/$artifact" "$bin_path"
 ok "installed binary -> $bin_path"
 
 # ---- env file (0600; holds the token, NOT passed on the command line) ------
@@ -814,6 +873,8 @@ LATTICE_PROXY_USAGE_URL=$(quote_env "${LATTICE_PROXY_USAGE_URL:-}")
 LATTICE_PROXY_USAGE_XRAY_API=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_API:-}")
 LATTICE_PROXY_USAGE_XRAY_BIN=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_BIN:-}")
 LATTICE_PROXY_USAGE_XRAY_PATTERN=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}")
+LATTICE_FALLBACK_SERVERS=$(quote_env "${LATTICE_FALLBACK_SERVERS:-}")
+LATTICE_WG_RERESOLVE_INTERVAL=$(quote_env "${LATTICE_WG_RERESOLVE_INTERVAL:-}")
 EOF
 chmod 0600 "$env_path"
 ok "wrote env -> $env_path"
@@ -899,6 +960,32 @@ EOF
     rc-service "$service_name" restart
     ok "openrc service added (boot autostart) + started"
     ;;
+  procd)
+    # OpenWrt: procd respawns a crashed agent (respawn retry 0 is unlimited)
+    # and sends its output to logd, which keeps it in RAM instead of wearing
+    # the flash. The token stays in the 0600 env file: the command line names
+    # only the env file and the binary.
+    cat >"$procd_path" <<EOF
+#!/bin/sh /etc/rc.common
+# Written by the Lattice agent installer.
+USE_PROCD=1
+START=99
+STOP=10
+
+start_service() {
+	procd_open_instance "$service_name"
+	procd_set_param command /bin/sh -c 'set -a; . "\$1"; set +a; exec "\$2"' sh "$env_path" "$bin_path"
+	procd_set_param respawn 3600 10 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+EOF
+    chmod +x "$procd_path"
+    "$procd_path" enable
+    "$procd_path" restart
+    ok "procd service enabled (boot autostart) + started"
+    ;;
   launchd)
     # launchd: token lives in EnvironmentVariables (plist is 0600), not argv.
     # Every value is XML-escaped so enrollment commands with URL query
@@ -944,6 +1031,8 @@ EOF
     <key>LATTICE_PROXY_USAGE_XRAY_API</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_XRAY_API:-}")</string>
     <key>LATTICE_PROXY_USAGE_XRAY_BIN</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_XRAY_BIN:-}")</string>
     <key>LATTICE_PROXY_USAGE_XRAY_PATTERN</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}")</string>
+    <key>LATTICE_FALLBACK_SERVERS</key><string>$(xml_escape "${LATTICE_FALLBACK_SERVERS:-}")</string>
+    <key>LATTICE_WG_RERESOLVE_INTERVAL</key><string>$(xml_escape "${LATTICE_WG_RERESOLVE_INTERVAL:-}")</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -958,9 +1047,10 @@ EOF
     ok "launchd daemon installed (RunAtLoad boot autostart) + started"
     ;;
   none)
-    die "no supported service manager found (need systemd, openrc, or launchd). Binary is at $bin_path; run it manually with the env in $env_path."
+    die "no supported service manager found (need systemd, openrc, procd, or launchd). Binary is at $bin_path; run it manually with the env in $env_path."
     ;;
 esac
 
 echo
 ok "lattice-agent ${version} installed under $LATTICE_HOME for node ${node_id}"
+echo "    status: sh install.sh --status    restart: sh install.sh --restart"

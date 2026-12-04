@@ -9,6 +9,7 @@ require github.com/LatticeNet/lattice-sdk v0.2.25-alpha.1
 require github.com/creack/pty v1.1.24
 
 require (
+	filippo.io/age v1.2.1
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	golang.org/x/net v0.60.0
 	golang.org/x/sys v0.48.0
@@ -17,6 +18,7 @@ require (
 )
 
 require (
+	golang.org/x/crypto v0.57.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 )

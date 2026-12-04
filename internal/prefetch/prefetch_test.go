@@ -592,6 +592,29 @@ func TestPrefetchSendsTheCredentialOnlyToItsServer(t *testing.T) {
 	}
 }
 
+// SetEndpoint is how the agent moves the prefetcher to a fallback control
+// plane or its canonical node ID: the next download carries the new node id.
+func TestPrefetchSetEndpointMovesLaterDownloads(t *testing.T) {
+	f := newFixture(t, 16<<10, true)
+	f.ts.behave = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+		if r.Header.Get("Authorization") != "Bearer "+testToken || r.URL.Query().Get("node_id") != "node_aaaaaaaaaaaaaaaa" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return true
+		}
+		w.Header().Set("ETag", `"`+f.ts.digest+`"`)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(f.data))
+		return true
+	}
+	p := New(f.opts)
+	p.SetEndpoint(f.ts.URL+"/", "node_aaaaaaaaaaaaaaaa")
+	p.Update(f.config())
+	waitState(t, p, model.AgentPrefetchComplete)
+	seen := f.ts.seen()
+	if len(seen) != 1 || seen[0].URL.RawQuery != "node_id=node_aaaaaaaaaaaaaaaa" {
+		t.Fatalf("requests after SetEndpoint: %d, first query %q", len(seen), seen[0].URL.RawQuery)
+	}
+}
+
 // A server that answers with another ETag, another range or another total
 // is not continued.
 func TestPrefetchRefusesAResponseForOtherBytes(t *testing.T) {

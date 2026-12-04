@@ -4,11 +4,11 @@
 // itself: the control plane being down.
 //
 // It runs as its own process (lattice-agent -witness <config>), apart from the
-// agent's loop, because the agent exits when its first hello fails and would
-// therefore be absent for the whole of an outage that began before it
-// restarted. The witness holds no node token, carries no fleet data, and
-// talks only to the control plane's public health URL, the reference URLs and
-// the bark-server on its own loopback interface. Standard library only.
+// agent's loop, so an agent wedged or restarting during an outage cannot take
+// the witness with it. The witness holds no node token, carries no fleet
+// data, and talks only to the control plane's public health URL, the
+// reference URLs and the bark-server on its own loopback interface. Standard
+// library and the SDK model only.
 package witness
 
 import (
@@ -86,6 +86,13 @@ type Config struct {
 	HoldSeconds     int    `json:"hold_seconds,omitempty"`
 	RecoverSeconds  int    `json:"recover_seconds,omitempty"`
 	StateFile       string `json:"state_file,omitempty"`
+	// LeasePublicKey is the operator's Ed25519 public key (hex or base64)
+	// that signs maintenance leases. Empty means leases are ignored and
+	// every outage pages. -witness-lease-pubkey overrides it.
+	LeasePublicKey string `json:"lease_pubkey,omitempty"`
+	// LeaseFile is a local maintenance lease file. Empty means
+	// witness-lease.json beside the state file.
+	LeaseFile string `json:"lease_file,omitempty"`
 }
 
 // Interval is the time between checks.
@@ -105,6 +112,14 @@ func (c Config) State() string {
 		return DefaultStateFile
 	}
 	return c.StateFile
+}
+
+// Lease is the local maintenance lease file.
+func (c Config) Lease() string {
+	if strings.TrimSpace(c.LeaseFile) == "" {
+		return filepath.Join(filepath.Dir(c.State()), DefaultLeaseFileName)
+	}
+	return c.LeaseFile
 }
 
 // Level is the level of the unreachable push.
@@ -173,6 +188,14 @@ func (c Config) Validate() error {
 	}
 	if c.StateFile != "" && !filepath.IsAbs(c.StateFile) {
 		return errors.New("state_file must be an absolute path")
+	}
+	if c.LeasePublicKey != "" {
+		if _, err := ParseLeasePublicKey(c.LeasePublicKey); err != nil {
+			return fmt.Errorf("lease_pubkey: %w", err)
+		}
+	}
+	if c.LeaseFile != "" && !filepath.IsAbs(c.LeaseFile) {
+		return errors.New("lease_file must be an absolute path")
 	}
 	interval := c.Interval()
 	if interval < minInterval || interval > maxInterval {

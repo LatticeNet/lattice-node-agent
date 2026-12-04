@@ -21,6 +21,13 @@ const (
 	terminalControlBackoffMax  = 30 * time.Second
 )
 
+// terminalControlDialer dials the control socket the way every other agent
+// request reaches the server: through HTTP_PROXY / HTTPS_PROXY / NO_PROXY
+// when the host sets them, as http.DefaultTransport does.
+func terminalControlDialer() *websocket.Dialer {
+	return &websocket.Dialer{HandshakeTimeout: terminalControlDialTimeout, Proxy: http.ProxyFromEnvironment}
+}
+
 type terminalControlMessage struct {
 	Type    string                `json:"type"`
 	Session model.TerminalSession `json:"session,omitempty"`
@@ -53,24 +60,47 @@ func (m *terminalManager) runControlLoop(ctx context.Context) {
 }
 
 func (m *terminalManager) runControlOnce(ctx context.Context) error {
-	controlURL, err := terminalControlURL(m.cfg.Server, m.cfg.NodeID)
+	onceCtx, cancelOnce := context.WithCancel(ctx)
+	defer cancelOnce()
+	m.cfgMu.Lock()
+	cfg := m.cfg
+	m.controlCancel = cancelOnce
+	m.cfgMu.Unlock()
+	defer func() {
+		m.cfgMu.Lock()
+		m.controlCancel = nil
+		m.cfgMu.Unlock()
+	}()
+
+	controlURL, err := terminalControlURL(cfg.Server, cfg.NodeID)
 	if err != nil {
 		return err
 	}
-	dialer := websocket.Dialer{HandshakeTimeout: terminalControlDialTimeout}
+	dialer := terminalControlDialer()
 	header := http.Header{}
-	header.Set("Authorization", "Bearer "+m.cfg.Token)
-	conn, resp, err := dialer.DialContext(ctx, controlURL, header)
+	header.Set("Authorization", "Bearer "+cfg.Token)
+	conn, resp, err := dialer.DialContext(onceCtx, controlURL, header)
 	if err != nil {
 		if resp != nil {
 			return fmt.Errorf("terminal control stream: server returned %s", resp.Status)
 		}
 		return err
 	}
-	defer conn.Close()
+	doneClose := make(chan struct{})
+	go func() {
+		select {
+		case <-onceCtx.Done():
+			_ = conn.Close()
+		case <-doneClose:
+		}
+	}()
+	defer func() {
+		close(doneClose)
+		_ = conn.Close()
+	}()
 	conn.SetReadLimit(terminalControlReadLimit)
 	m.setControlConnected(true)
-	debugf(m.cfg, "terminal control stream connected")
+	debugf(cfg, "terminal control stream connected")
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
@@ -78,27 +108,27 @@ func (m *terminalManager) runControlOnce(ctx context.Context) error {
 		}
 		var msg terminalControlMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
-			debugf(m.cfg, "terminal control message decode error: %v", err)
+			debugf(cfg, "terminal control message decode error: %v", err)
 			continue
 		}
 		switch msg.Type {
 		case "trace.config":
 			if msg.Trace == nil {
-				debugf(m.cfg, "trace control message carried no config")
+				debugf(cfg, "trace control message carried no config")
 				continue
 			}
 			if m.onTraceConfig != nil {
-				m.onTraceConfig(ctx, *msg.Trace)
+				m.onTraceConfig(onceCtx, *msg.Trace)
 			}
 
 		case "terminal.open":
-			if msg.Session.ID == "" || msg.Session.NodeID != m.cfg.NodeID {
-				debugf(m.cfg, "terminal control ignored invalid session: type=%s session=%s node=%s", msg.Type, msg.Session.ID, msg.Session.NodeID)
+			if msg.Session.ID == "" || msg.Session.NodeID != cfg.NodeID {
+				debugf(cfg, "terminal control ignored invalid session: type=%s session=%s node=%s", msg.Type, msg.Session.ID, msg.Session.NodeID)
 				continue
 			}
 			m.startSession(ctx, msg.Session)
 		default:
-			debugf(m.cfg, "terminal control ignored unknown message: %s", msg.Type)
+			debugf(cfg, "terminal control ignored unknown message: %s", msg.Type)
 		}
 	}
 }
