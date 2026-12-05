@@ -192,9 +192,10 @@ func discoverRuntimeConfig(source Source, nodeID string, at time.Time) (model.Si
 	}
 	routeMap := singBoxRouteMap(configs)
 	outboundMap := singBoxOutboundMap(configs)
+	downstreamsByTag, _ := singBoxInboundDownstreams(configs, outboundMap)
 	inv := model.SingBoxInventory{NodeID: nodeID, At: at.UTC(), Status: "ok", Nodes: []model.SingBoxNode{}}
 	for _, parsed := range configs {
-		inv.Nodes = append(inv.Nodes, parseSingBoxRuntimeConfig(parsed.path, parsed.cfg, routeMap, outboundMap, strings.TrimSpace(source.Addr))...)
+		inv.Nodes = append(inv.Nodes, parseSingBoxRuntimeConfig(parsed.path, parsed.cfg, routeMap, outboundMap, downstreamsByTag, strings.TrimSpace(source.Addr))...)
 	}
 	if inv.Nodes == nil {
 		inv.Nodes = []model.SingBoxNode{}
@@ -313,6 +314,7 @@ func enrichSingBoxNodesFromConfig(source Source, nodes []model.SingBoxNode) {
 	}
 	routeMap := singBoxRouteMap(configs)
 	outboundMap := singBoxOutboundMap(configs)
+	downstreamsByTag, downstreamsByFile := singBoxInboundDownstreams(configs, outboundMap)
 	latticeByInbound := singBoxLatticeByInbound(configs)
 	for i := range nodes {
 		tag := strings.TrimSpace(nodes[i].Name)
@@ -337,6 +339,22 @@ func enrichSingBoxNodesFromConfig(source Source, nodes []model.SingBoxNode) {
 			// Derived from the ref just replaced, so it cannot be kept; the
 			// lookup below refills it from the outbound actually in use.
 			nodes[i].OutboundType = ""
+		}
+		targets := downstreamsByTag[tag]
+		if len(targets) == 0 {
+			targets = downstreamsByFile[tag]
+		}
+		if len(targets) > 0 {
+			if raw, err := json.Marshal(targets); err == nil {
+				if nodes[i].Metadata == nil {
+					nodes[i].Metadata = map[string]string{}
+				}
+				nodes[i].Metadata[singBoxDownstreamsMetaKey] = string(raw)
+			}
+			if nodes[i].OutboundRef == "" || nodes[i].OutboundRef == "direct" {
+				nodes[i].OutboundRef = targets[0].Tag
+				nodes[i].OutboundType = ""
+			}
 		}
 		if nodes[i].OutboundRef != "" {
 			// outboundMap already zeroes Server/ServerPort for terminal/logical
@@ -1418,6 +1436,7 @@ type singBoxRuntimeRoute struct {
 
 type singBoxRuntimeRouteRule struct {
 	Inbound  singBoxListable `json:"inbound"`
+	AuthUser singBoxListable `json:"auth_user"`
 	Outbound string          `json:"outbound"`
 	Action   string          `json:"action"`
 }
@@ -1486,7 +1505,7 @@ func singBoxRouteMap(configs []singBoxRuntimeConfigFile) map[string]string {
 		}
 		for _, rule := range parsed.cfg.Route.Rules {
 			outbound := strings.TrimSpace(rule.Outbound)
-			if outbound == "" {
+			if outbound == "" || len(rule.AuthUser) > 0 {
 				continue
 			}
 			for _, inbound := range rule.Inbound {
@@ -1498,6 +1517,120 @@ func singBoxRouteMap(configs []singBoxRuntimeConfigFile) map[string]string {
 		}
 	}
 	return routes
+}
+
+type singBoxDownstreamTarget struct {
+	Tag        string `json:"tag"`
+	Type       string `json:"type,omitempty"`
+	Server     string `json:"server"`
+	ServerPort int    `json:"server_port"`
+}
+
+const singBoxDownstreamsMetaKey = "downstream_targets"
+
+// singBoxInboundDownstreams collects every remote outbound target reachable
+// from each inbound tag (either directly via `inbound` rules or via `auth_user`
+// fan-out rules matching users declared on that inbound). This lets multi-exit
+// relay hubs (such as Metix relays and cd entry hubs) project all downstream
+// jump edges onto the topology graph without mutating single-outbound lines.
+func singBoxInboundDownstreams(configs []singBoxRuntimeConfigFile, outboundMap map[string]singBoxRuntimeOutbound) (byInboundTag map[string][]singBoxDownstreamTarget, byFileBase map[string][]singBoxDownstreamTarget) {
+	byInboundTag = map[string][]singBoxDownstreamTarget{}
+	byFileBase = map[string][]singBoxDownstreamTarget{}
+
+	// Map user name -> inbound tags & file basenames that declare that user.
+	userInbounds := map[string][]string{}
+	fileInbounds := map[string][]string{}
+	for _, parsed := range configs {
+		base := filepath.Base(parsed.path)
+		for _, in := range parsed.cfg.Inbounds {
+			tag := strings.TrimSpace(in.Tag)
+			if tag == "" {
+				tag = base
+			}
+			fileInbounds[base] = append(fileInbounds[base], tag)
+			for _, rawUser := range in.Users {
+				var u struct {
+					Name     string `json:"name"`
+					Username string `json:"username"`
+				}
+				if json.Unmarshal(rawUser, &u) == nil {
+					for _, uname := range []string{strings.TrimSpace(u.Name), strings.TrimSpace(u.Username)} {
+						if uname != "" && !slices.Contains(userInbounds[uname], tag) {
+							userInbounds[uname] = append(userInbounds[uname], tag)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	seen := map[string]map[string]bool{}
+	addTarget := func(inTag, outTag string) {
+		inTag = strings.TrimSpace(inTag)
+		outTag = strings.TrimSpace(outTag)
+		if inTag == "" || outTag == "" {
+			return
+		}
+		ob, ok := outboundMap[outTag]
+		if !ok || ob.Server == "" || ob.ServerPort <= 0 {
+			return
+		}
+		key := fmt.Sprintf("%s|%s:%d", ob.Tag, strings.ToLower(ob.Server), ob.ServerPort)
+		if seen[inTag] == nil {
+			seen[inTag] = map[string]bool{}
+		}
+		if seen[inTag][key] {
+			return
+		}
+		seen[inTag][key] = true
+		byInboundTag[inTag] = append(byInboundTag[inTag], singBoxDownstreamTarget{
+			Tag:        ob.Tag,
+			Type:       ob.Type,
+			Server:     ob.Server,
+			ServerPort: ob.ServerPort,
+		})
+	}
+
+	for _, parsed := range configs {
+		if parsed.cfg.Route == nil {
+			continue
+		}
+		for _, rule := range parsed.cfg.Route.Rules {
+			outbound := strings.TrimSpace(rule.Outbound)
+			if outbound == "" {
+				continue
+			}
+			if len(rule.Inbound) > 0 {
+				for _, inTag := range rule.Inbound {
+					addTarget(inTag, outbound)
+				}
+			} else if len(rule.AuthUser) > 0 {
+				for _, au := range rule.AuthUser {
+					for _, inTag := range userInbounds[strings.TrimSpace(au)] {
+						addTarget(inTag, outbound)
+					}
+				}
+			}
+		}
+	}
+
+	fileSeen := map[string]map[string]bool{}
+	for base, tags := range fileInbounds {
+		for _, t := range tags {
+			for _, dst := range byInboundTag[t] {
+				key := fmt.Sprintf("%s|%s:%d", dst.Tag, strings.ToLower(dst.Server), dst.ServerPort)
+				if fileSeen[base] == nil {
+					fileSeen[base] = map[string]bool{}
+				}
+				if fileSeen[base][key] {
+					continue
+				}
+				fileSeen[base][key] = true
+				byFileBase[base] = append(byFileBase[base], dst)
+			}
+		}
+	}
+	return byInboundTag, byFileBase
 }
 
 // singBoxOutboundMap indexes every declared outbound by its tag across all config
@@ -1528,7 +1661,7 @@ func singBoxOutboundMap(configs []singBoxRuntimeConfigFile) map[string]singBoxRu
 	return outbounds
 }
 
-func parseSingBoxRuntimeConfig(path string, cfg singBoxRuntimeConfig, routeMap map[string]string, outboundMap map[string]singBoxRuntimeOutbound, addr string) []model.SingBoxNode {
+func parseSingBoxRuntimeConfig(path string, cfg singBoxRuntimeConfig, routeMap map[string]string, outboundMap map[string]singBoxRuntimeOutbound, downstreamsByTag map[string][]singBoxDownstreamTarget, addr string) []model.SingBoxNode {
 	nodes := make([]model.SingBoxNode, 0, len(cfg.Inbounds))
 	for _, in := range cfg.Inbounds {
 		if strings.TrimSpace(in.Type) == "" && strings.TrimSpace(in.Tag) == "" && in.ListenPort == 0 {
@@ -1559,6 +1692,19 @@ func parseSingBoxRuntimeConfig(path string, cfg singBoxRuntimeConfig, routeMap m
 		if in.ListenPort > 0 {
 			port = strconv.Itoa(in.ListenPort)
 		}
+		meta := singBoxRuntimeMetadata(in.Lattice)
+		outboundRef := routeMap[name]
+		if targets := downstreamsByTag[name]; len(targets) > 0 {
+			if raw, err := json.Marshal(targets); err == nil {
+				if meta == nil {
+					meta = map[string]string{}
+				}
+				meta[singBoxDownstreamsMetaKey] = string(raw)
+			}
+			if outboundRef == "" || outboundRef == "direct" {
+				outboundRef = targets[0].Tag
+			}
+		}
 		node := model.SingBoxNode{
 			Name:             name,
 			LineID:           singBoxLatticeString(in.Lattice, "line_id"),
@@ -1569,10 +1715,10 @@ func parseSingBoxRuntimeConfig(path string, cfg singBoxRuntimeConfig, routeMap m
 			Port:             port,
 			SNI:              sni,
 			ListenHost:       strings.TrimSpace(in.Listen),
-			OutboundRef:      routeMap[name],
+			OutboundRef:      outboundRef,
 			UserCount:        len(in.Users),
 			UserKnown:        in.Users != nil,
-			Metadata:         singBoxRuntimeMetadata(in.Lattice),
+			Metadata:         meta,
 		}
 		// Resolve the outbound tag to its downstream destination so the server can
 		// draw cross-node relay (jump) edges. Terminal outbounds (e.g. "direct")

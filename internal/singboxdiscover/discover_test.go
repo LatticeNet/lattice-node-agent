@@ -1085,3 +1085,62 @@ func TestScalarRouteInboundStillYieldsTheDownstream(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverEnrichesAuthUserMultiOutboundFanout(t *testing.T) {
+	files := map[string]string{
+		"/etc/sing-box/conf/outbounds.json": `{
+			"outbounds":[
+				{"tag":"out-sg","type":"vless","server":"61.13.236.35","server_port":54101},
+				{"tag":"out-mys","type":"vless","server":"218.208.109.44","server_port":54102},
+				{"tag":"direct","type":"direct"}
+			]
+		}`,
+		"/etc/sing-box/conf/zz-manual-hy2-salamander.json": `{
+			"inbounds":[
+				{"tag":"HY2-SALAMANDER-37443","type":"hysteria2","listen":"::","listen_port":37443,"users":[{"name":"u-sg"},{"name":"u-mys"},{"name":"pdirect"}]},
+				{"tag":"LOCAL-SOCKS-FOR-XRAY","type":"socks","listen":"127.0.0.1","listen_port":27080,"users":[{"username":"u-sg"},{"username":"u-mys"}]}
+			],
+			"route":{"rules":[
+				{"inbound":["HY2-SALAMANDER-37443","LOCAL-SOCKS-FOR-XRAY"],"auth_user":["u-sg"],"outbound":"out-sg"},
+				{"auth_user":["u-mys"],"outbound":"out-mys"},
+				{"inbound":["HY2-SALAMANDER-37443"],"auth_user":["pdirect"],"outbound":"direct"}
+			]}
+		}`,
+	}
+	src := Source{
+		Addr: "64.186.230.101",
+		runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[len(args)-1] {
+			case "list":
+				return []byte(`{"ok":true,"count":1,"nodes":[{"name":"zz-manual-hy2-salamander.json","protocol":"hysteria2","port":"37443","outbound_ref":"direct"}]}`), nil
+			case "provision":
+				return []byte(`{}`), nil
+			}
+			return nil, errors.New("no inspect")
+		},
+		runtimeFiles: func() []string {
+			return []string{"/etc/sing-box/conf/outbounds.json", "/etc/sing-box/conf/zz-manual-hy2-salamander.json"}
+		},
+		readFile: func(p string) ([]byte, error) {
+			if raw, ok := files[p]; ok {
+				return []byte(raw), nil
+			}
+			return nil, os.ErrNotExist
+		},
+	}
+	inv, err := Discover(context.Background(), src, "dmit-1")
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(inv.Nodes) != 1 {
+		t.Fatalf("nodes = %+v", inv.Nodes)
+	}
+	n := inv.Nodes[0]
+	if n.OutboundRef != "out-sg" || n.OutboundServer != "61.13.236.35" || n.OutboundPort != "54101" {
+		t.Fatalf("primary fanout target not promoted over direct: %+v", n)
+	}
+	raw := n.Metadata[singBoxDownstreamsMetaKey]
+	if !strings.Contains(raw, "61.13.236.35") || !strings.Contains(raw, "218.208.109.44") || strings.Contains(raw, `"direct"`) {
+		t.Fatalf("unexpected downstream_targets metadata: %s", raw)
+	}
+}
