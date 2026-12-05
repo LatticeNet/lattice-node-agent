@@ -38,8 +38,9 @@ func Collect() model.Metrics {
 	now := time.Now().UTC()
 	m := model.Metrics{CollectedAt: now}
 	m.Load1, m.Load5, m.Load15 = readLoadAvg()
-	m.MemoryUsed, m.MemoryTotal = readMemory()
+	m.MemoryUsed, m.MemoryTotal, m.SwapUsed, m.SwapTotal = readMemoryAndSwap()
 	m.DiskUsed, m.DiskTotal = readDisk("/")
+	m.Disks = collectDiskMounts()
 	m.NetRxBytes, m.NetTxBytes = readNetDev()
 	m.NetRxSpeed, m.NetTxSpeed = netSpeed(m.NetRxBytes, m.NetTxBytes, now)
 	m.UptimeSeconds = readUptime()
@@ -184,11 +185,16 @@ func readLoadAvg() (l1, l5, l15 float64) {
 }
 
 func readMemory() (used, total uint64) {
+	u, t, _, _ := readMemoryAndSwap()
+	return u, t
+}
+
+func readMemoryAndSwap() (used, total, swapUsed, swapTotal uint64) {
 	file, err := os.Open("/proc/meminfo")
 	if err != nil {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
-		return ms.Alloc, ms.Sys
+		return ms.Alloc, ms.Sys, 0, 0
 	}
 	defer file.Close()
 	values := map[string]uint64{}
@@ -207,7 +213,12 @@ func readMemory() (used, total uint64) {
 	if total > available {
 		used = total - available
 	}
-	return used, total
+	swapTotal = values["SwapTotal"]
+	swapFree := values["SwapFree"]
+	if swapTotal > swapFree {
+		swapUsed = swapTotal - swapFree
+	}
+	return used, total, swapUsed, swapTotal
 }
 
 func readDisk(path string) (used, total uint64) {

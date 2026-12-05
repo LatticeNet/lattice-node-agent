@@ -26,13 +26,20 @@ func Collect() model.HostFacts {
 	}
 	facts.Platform, facts.PlatformVersion = parseOSRelease(readFile("/etc/os-release"))
 	facts.KernelVersion = strings.TrimSpace(readFile("/proc/sys/kernel/osrelease"))
-	facts.CPUModel = firstCPUModel(readFile("/proc/cpuinfo"))
+	cpuinfo := readFile("/proc/cpuinfo")
+	facts.CPUModel = firstCPUModel(cpuinfo)
+	facts.CPUMHz, facts.CPUBogoMIPS, facts.CPUFlags = parseCPUExtended(cpuinfo)
 	facts.MemoryTotal, facts.SwapTotal = parseMeminfo(readFile("/proc/meminfo"))
 	if up := parseUptimeSeconds(readFile("/proc/uptime")); up > 0 {
 		facts.BootTime = now.Add(-time.Duration(up) * time.Second) // #nosec G115 -- seconds of uptime from /proc/uptime, far below 2^63
 	}
 	facts.Virtualization = detectVirtualization()
 	facts.InitSystem, facts.FlashStorage = edgeFacts(runtime.GOOS, facts.Virtualization)
+	facts.TCPCongestion = strings.TrimSpace(readFile("/proc/sys/net/ipv4/tcp_congestion_control"))
+	facts.DefaultQdisc = strings.TrimSpace(readFile("/proc/sys/net/core/default_qdisc"))
+	facts.MPTCPDisabled = parseSysctlBoolZeroMeansTrue(readFile("/proc/sys/net/mptcp/enabled"))
+	facts.IPv4Forwarding = parseSysctlBoolOneMeansTrue(readFile("/proc/sys/net/ipv4/ip_forward"))
+	facts.Users = parseHostUsers(readFile("/etc/passwd"), readFile("/etc/group"))
 	return facts
 }
 
