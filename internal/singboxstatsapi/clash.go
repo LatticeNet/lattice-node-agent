@@ -17,7 +17,7 @@ type ClashResult struct {
 	Addr   string
 	Secret string
 	Path   string // the file that declared the API
-	// Inbound is the tag of the only inbound reachable from outside the host.
+	// Inbound is the tag of the only inbound that serves the outside.
 	// It is empty when there is not exactly one, and Ambiguous says why.
 	Inbound   string
 	Ambiguous string
@@ -30,6 +30,12 @@ func (r ClashResult) String() string {
 
 // GoString does the same for %#v.
 func (r ClashResult) GoString() string { return r.String() }
+
+// localHelperTypes are the inbounds a node runs on loopback for its own
+// processes: a DNS forwarder, a proxy for certbot. Any other type on loopback,
+// a vless inbound for example, is a line served through an L4 front such as
+// nginx stream, so outside traffic does reach it.
+var localHelperTypes = map[string]bool{"direct": true, "http": true, "mixed": true, "socks": true}
 
 // DiscoverClash finds experimental.clash_api in the given config files and the
 // inbound its totals can be attributed to. An empty Addr means no file enables
@@ -81,7 +87,7 @@ func DiscoverClash(files []string) (ClashResult, error) {
 				tun = true
 				continue
 			}
-			if ip := net.ParseIP(strings.TrimSpace(in.Listen)); ip != nil && ip.IsLoopback() {
+			if ip := net.ParseIP(strings.TrimSpace(in.Listen)); ip != nil && ip.IsLoopback() && localHelperTypes[in.Type] {
 				continue
 			}
 			public = append(public, strings.TrimSpace(in.Tag))
