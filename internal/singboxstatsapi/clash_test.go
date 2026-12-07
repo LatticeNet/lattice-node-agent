@@ -41,6 +41,8 @@ func TestDiscoverClashRefusesToGuessTheInbound(t *testing.T) {
 	for name, other := range map[string]string{
 		"second inbound": `{"inbounds":[{"type":"hysteria2","tag":"hy2","listen":"::"}]}`,
 		"endpoint":       `{"endpoints":[{"type":"wireguard","tag":"wg"}]}`,
+		// Behind nginx stream on 443, so its traffic is not the exit's.
+		"fronted inbound": `{"inbounds":[{"type":"vless","tag":"reality","listen":"127.0.0.1"}]}`,
 	} {
 		got, err := DiscoverClash(writeConfigs(t, exitOnly, clashOn, other))
 		if err != nil || got.Inbound != "" || !strings.Contains(got.Ambiguous, "2 public inbounds") {
