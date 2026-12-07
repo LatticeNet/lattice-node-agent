@@ -205,6 +205,32 @@ func (c *Client) Connections(ctx context.Context) (ConnectionsSnapshot, error) {
 	return snapshot, nil
 }
 
+// Totals is the traffic the core has carried since it started, over every
+// inbound, including connections that have closed.
+type Totals struct {
+	Upload   int64
+	Download int64
+}
+
+// Totals fetches /connections and keeps only its process-wide counters.
+//
+// A body without the counters is an error, not zero: the caller reports them as
+// cumulative, and one false zero would make the next true value count again in
+// full.
+func (c *Client) Totals(ctx context.Context) (Totals, error) {
+	var body struct {
+		UploadTotal   *int64 `json:"uploadTotal"`
+		DownloadTotal *int64 `json:"downloadTotal"`
+	}
+	if err := c.getJSON(ctx, "/connections", nil, &body); err != nil {
+		return Totals{}, err
+	}
+	if body.UploadTotal == nil || body.DownloadTotal == nil {
+		return Totals{}, fmt.Errorf("singboxapi: /connections carries no traffic totals")
+	}
+	return Totals{Upload: *body.UploadTotal, Download: *body.DownloadTotal}, nil
+}
+
 // getJSON performs one bounded GET and decodes the body.
 func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out any) error {
 	if ctx == nil {

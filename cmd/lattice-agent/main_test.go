@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1323,15 +1325,22 @@ func TestSingBoxStatsDiscoveryRefresh(t *testing.T) {
 	calls := 0
 	result := singboxstatsapi.Result{Addr: "127.0.0.1:8080", Path: "/etc/sing-box/config.json"}
 	var discoverErr error
-	d := &singBoxStatsDiscovery{discover: func() (singboxstatsapi.Result, error) {
-		calls++
-		return result, discoverErr
-	}}
+	clash := singboxstatsapi.ClashResult{Addr: "127.0.0.1:9090", Inbound: "exit"}
+	d := &singBoxStatsDiscovery{
+		discover: func() (singboxstatsapi.Result, error) {
+			calls++
+			return result, discoverErr
+		},
+		discoverClash: func() (singboxstatsapi.ClashResult, error) { return clash, nil },
+	}
 
 	cfg := agentConfig{SingBoxDiscover: true}
 	d.refresh(&cfg)
 	if cfg.SingBoxStatsAPIDiscovered != "127.0.0.1:8080" || calls != 1 {
 		t.Fatalf("discovered address not applied: %+v calls=%d", cfg, calls)
+	}
+	if cfg.SingBoxClashDiscovered.Addr != "" {
+		t.Fatalf("a declared stats api must win over the clash api: %+v", cfg)
 	}
 
 	// An explicit value wins and discovery does not even run.
@@ -1367,6 +1376,72 @@ func TestSingBoxStatsDiscoveryRefresh(t *testing.T) {
 	d.refresh(&cfg)
 	if cfg.SingBoxStatsAPIDiscovered != "" || calls != 3 {
 		t.Fatalf("stats off must clear the address: %+v calls=%d", cfg, calls)
+	}
+	if cfg.SingBoxClashDiscovered != clash {
+		t.Fatalf("without a stats api the clash api is the source: %+v", cfg)
+	}
+	cfg.SingBoxStatsAPI = "127.0.0.1:8080"
+	d.refresh(&cfg)
+	if cfg.SingBoxClashDiscovered.Addr != "" {
+		t.Fatalf("an explicit source must clear the clash api: %+v", cfg)
+	}
+}
+
+// The reported counter is the core's totals under the inbound's tag, sent with
+// the config's secret, and the secret reaches neither the server nor a dump of
+// the agent config.
+func TestReportProxyUsageUsesDiscoveredClashAPI(t *testing.T) {
+	const secret = "clash-secret-value"
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"uploadTotal":700,"downloadTotal":9000,"connections":[{"upload":1,"download":2}],"memory":1}`)
+	}))
+	defer core.Close()
+	oldClient := httpClient
+	defer func() { httpClient = oldClient }()
+	var posted []model.ProxyUsageSnapshot
+	httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("the clash api secret was posted: %s", raw)
+		}
+		var body struct {
+			Snapshot model.ProxyUsageSnapshot `json:"snapshot"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		posted = append(posted, body.Snapshot)
+		return testResponse(http.StatusOK, `{"ok":true}`), nil
+	})}
+	cfg := agentConfig{
+		Server: "http://lattice.test", NodeID: "node-a", Token: "node-secret", ProxyUsageTimeout: 2 * time.Second,
+		SingBoxClashDiscovered: singboxstatsapi.ClashResult{Addr: strings.TrimPrefix(core.URL, "http://"), Secret: secret, Inbound: "vless-reality-exit"},
+	}
+	if err := reportProxyUsage(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := posted[0]
+	if got.CollectorSource != "singbox-clash" || got.CollectorStatus != "ok" ||
+		!reflect.DeepEqual(got.InboundTraffic, map[string]model.ProxyTrafficCounter{"vless-reality-exit": {Uplink: 700, Downlink: 9000}}) {
+		t.Fatalf("snapshot = %+v", got)
+	}
+	if dump := fmt.Sprintf("%+v %#v %v", cfg, cfg, cfg); strings.Contains(dump, secret) {
+		t.Fatal("a dump of the agent config carries the clash api secret")
+	}
+
+	cfg.SingBoxClashDiscovered.Inbound, cfg.SingBoxClashDiscovered.Ambiguous = "", "2 public inbounds"
+	if err := reportProxyUsage(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := posted[1]; got.CollectorStatus != "stats_off" || got.CollectorError != "2 public inbounds" || len(got.InboundTraffic) != 0 {
+		t.Fatalf("an unattributable total must be reported as stats_off with the reason: %+v", got)
 	}
 }
 

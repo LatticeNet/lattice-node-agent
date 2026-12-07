@@ -210,17 +210,21 @@ type agentConfig struct {
 	// configured. It is refreshed every interval and never reported as
 	// configuration: the explicit flag, env, or profile value always wins.
 	SingBoxStatsAPIDiscovered string
-	SingBoxDiscover           bool
-	SingBoxBin                string
-	SingBoxMeta               string
-	ReportFacts               bool
-	DisableCollectors         string
-	CertTargets               string
-	LogStateDir               string
-	LogPathAllow              string // the node's own log allowlist beyond /var/log/; the server cannot widen it
-	TaskOutboxDir             string
-	LinechainTxnDir           string
-	LinechainReady            bool
+	// SingBoxClashDiscovered is the fallback for a core built without
+	// with_v2ray_api: its Clash API, found the same way and under the same
+	// rules, and used only when no stats API is declared.
+	SingBoxClashDiscovered singboxstatsapi.ClashResult
+	SingBoxDiscover        bool
+	SingBoxBin             string
+	SingBoxMeta            string
+	ReportFacts            bool
+	DisableCollectors      string
+	CertTargets            string
+	LogStateDir            string
+	LogPathAllow           string // the node's own log allowlist beyond /var/log/; the server cannot widen it
+	TaskOutboxDir          string
+	LinechainTxnDir        string
+	LinechainReady         bool
 	// WGReresolveInterval is how often WireGuard peers with a DNS endpoint
 	// are re-resolved; 0 disables it.
 	WGReresolveInterval time.Duration
@@ -1462,6 +1466,10 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
+// proxyUsageStatusStatsOff is the collector status for a core whose config
+// cannot give per-line usage. The server defines it; the SDK does not.
+const proxyUsageStatusStatsOff = "stats_off"
+
 // proxyUsageSourcesConfigured counts the explicitly configured usage sources
 // (flag, env, or profile). The address discovered from the sing-box config is
 // not one of them: it only fills the gap when this returns zero.
@@ -1480,15 +1488,26 @@ func proxyUsageSourcesConfigured(cfg agentConfig) int {
 // remembers the last outcome so each change is logged once rather than every
 // interval.
 type singBoxStatsDiscovery struct {
-	discover func() (singboxstatsapi.Result, error)
-	last     singboxstatsapi.Result
-	lastErr  string
+	discover      func() (singboxstatsapi.Result, error)
+	discoverClash func() (singboxstatsapi.ClashResult, error)
+	last          singboxstatsapi.Result
+	lastErr       string
+	lastClash     string // the last Clash API outcome logged
 }
 
 func newSingBoxStatsDiscovery() *singBoxStatsDiscovery {
-	return &singBoxStatsDiscovery{discover: func() (singboxstatsapi.Result, error) {
-		return singboxstatsapi.Discover(singboxstatsapi.ConfigFiles())
-	}}
+	// refresh calls discoverClash only right after discover, so both work from
+	// one scan of /proc.
+	var files []string
+	return &singBoxStatsDiscovery{
+		discover: func() (singboxstatsapi.Result, error) {
+			files = singboxstatsapi.ConfigFiles()
+			return singboxstatsapi.Discover(files)
+		},
+		discoverClash: func() (singboxstatsapi.ClashResult, error) {
+			return singboxstatsapi.DiscoverClash(files)
+		},
+	}
 }
 
 // refresh stores the discovered address on cfg, or clears it. Discovery runs
@@ -1497,8 +1516,9 @@ func newSingBoxStatsDiscovery() *singBoxStatsDiscovery {
 // one" rule.
 func (d *singBoxStatsDiscovery) refresh(cfg *agentConfig) {
 	cfg.SingBoxStatsAPIDiscovered = ""
+	cfg.SingBoxClashDiscovered = singboxstatsapi.ClashResult{}
 	if !cfg.SingBoxDiscover || proxyUsageSourcesConfigured(*cfg) > 0 {
-		d.last, d.lastErr = singboxstatsapi.Result{}, ""
+		d.last, d.lastErr, d.lastClash = singboxstatsapi.Result{}, "", ""
 		return
 	}
 	result, err := d.discover()
@@ -1516,8 +1536,10 @@ func (d *singBoxStatsDiscovery) refresh(cfg *agentConfig) {
 			log.Printf("singbox stats api no longer declared in %s", d.last.Path)
 		}
 		d.last = singboxstatsapi.Result{}
+		d.refreshClash(cfg)
 		return
 	}
+	d.lastClash = ""
 	if result != d.last {
 		log.Printf("singbox stats api discovered at %s from %s", result.Addr, result.Path)
 		d.last = result
@@ -1525,18 +1547,43 @@ func (d *singBoxStatsDiscovery) refresh(cfg *agentConfig) {
 	cfg.SingBoxStatsAPIDiscovered = result.Addr
 }
 
+// refreshClash stores the Clash API fallback on cfg and logs each change once.
+func (d *singBoxStatsDiscovery) refreshClash(cfg *agentConfig) {
+	clash, err := d.discoverClash()
+	outcome := ""
+	switch {
+	case err != nil:
+		outcome = fmt.Sprintf("singbox clash api not used for usage: %v", err)
+	case clash.Ambiguous != "":
+		outcome = fmt.Sprintf("singbox clash api at %s not used for usage: %s", clash.Addr, clash.Ambiguous)
+	case clash.Addr != "":
+		outcome = fmt.Sprintf("singbox clash api at %s from %s reports usage for inbound %s", clash.Addr, clash.Path, clash.Inbound)
+	case d.lastClash != "":
+		log.Printf("singbox clash api no longer declared")
+	}
+	if outcome != "" && outcome != d.lastClash {
+		log.Print(outcome)
+	}
+	d.lastClash = outcome
+	if err == nil {
+		cfg.SingBoxClashDiscovered = clash
+	}
+}
+
 func reportProxyUsage(cfg agentConfig) error {
 	hasFile := strings.TrimSpace(cfg.ProxyUsageFile) != ""
 	hasURL := strings.TrimSpace(cfg.ProxyUsageURL) != ""
 	hasSingBox := strings.TrimSpace(cfg.SingBoxStatsAPI) != ""
+	hasClash := false
 	singBoxAPI := cfg.SingBoxStatsAPI
 	configured := proxyUsageSourcesConfigured(cfg)
 	if configured == 0 {
 		singBoxAPI = strings.TrimSpace(cfg.SingBoxStatsAPIDiscovered)
-		if singBoxAPI == "" {
+		hasSingBox = singBoxAPI != ""
+		hasClash = !hasSingBox && cfg.SingBoxClashDiscovered.Addr != ""
+		if !hasSingBox && !hasClash {
 			return nil
 		}
-		hasSingBox = true
 	}
 	if configured > 1 {
 		return fmt.Errorf("configure only one of proxy-usage-file, proxy-usage-url, proxy-usage-xray-api, or singbox-stats-api")
@@ -1561,6 +1608,20 @@ func reportProxyUsage(cfg agentConfig) error {
 		source = "singbox-stats"
 		snapshot, err = proxyusage.LoadSingBoxStats(context.Background(), proxyusage.SingBoxStatsSource{
 			APIAddr: singBoxAPI,
+			Timeout: cfg.ProxyUsageTimeout,
+		}, cfg.NodeID)
+	case hasClash:
+		source = "singbox-clash"
+		clash := cfg.SingBoxClashDiscovered
+		if clash.Ambiguous != "" {
+			// A configuration state rather than a fault, so it is reported as
+			// one; the server keeps the reason next to the node.
+			return reportProxyUsageCollectorHealth(cfg, source, proxyUsageStatusStatsOff, errors.New(clash.Ambiguous))
+		}
+		snapshot, err = proxyusage.LoadClashTotals(context.Background(), proxyusage.ClashTotalsSource{
+			APIAddr: clash.Addr,
+			Secret:  clash.Secret,
+			Inbound: clash.Inbound,
 			Timeout: cfg.ProxyUsageTimeout,
 		}, cfg.NodeID)
 	default:
