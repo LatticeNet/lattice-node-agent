@@ -413,6 +413,14 @@ missing checksum manifest aborts the install before the binary is written.
   direction-split `inbound_traffic`, `user_traffic`, and `outbound_traffic`
   maps, each capped at 4096 entries with the overflow counted in
   `ignored_counters`.
+- A core built without `with_v2ray_api` (every upstream release binary) has no
+  stats API. If its config declares none and enables `experimental.clash_api`
+  on loopback, the same agent reads the Clash API instead and reports as
+  `singbox-clash`. That API has one upload and one download total for the whole
+  core, so it is used only when exactly one inbound is reachable from outside
+  the host; with more, or with a `tun` inbound, the node reports `stats_off`
+  and says why. The API must be enabled in the config: being compiled in is not
+  enough, and enabling it needs a core restart.
 
 If a task-backed dashboard action reports `agent task execution disabled`, rerun
 the node detail page's generated reconfigure command with `allow_exec=true`
