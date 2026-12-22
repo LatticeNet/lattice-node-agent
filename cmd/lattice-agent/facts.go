@@ -13,18 +13,36 @@ import (
 
 const factReportTimeout = 10 * time.Second
 
+// reportFactsDefault turns facts on where the collectors work. A node that
+// does not report them is missing from the list of services.
+func reportFactsDefault(goos string) bool {
+	fallback := "0"
+	if goos == "linux" {
+		fallback = "1"
+	}
+	return env("LATTICE_REPORT_FACTS", fallback) == "1"
+}
+
 func buildFactScheduler(nodeID, disableCollectors, certTargets string) *collect.Scheduler {
 	var disabled []string
 	for _, part := range strings.Split(disableCollectors, ",") {
-		if s := strings.TrimSpace(part); s != "" {
+		switch s := strings.TrimSpace(part); s {
+		case "":
+		// The names before v0.3.13, which a node may still carry as its veto.
+		case "services":
+			disabled = append(disabled, "units")
+		case "docker":
+			disabled = append(disabled, "containers")
+		default:
 			disabled = append(disabled, s)
 		}
 	}
+	roster := &collect.Roster{}
 	collectors := []collect.Collector{
 		collect.KernelNetCollector{},
 		collect.SockMemCollector{},
-		collect.ServiceCollector{},
-		collect.DockerCollector{},
+		&collect.UnitsCollector{Roster: roster},
+		collect.ContainersCollector{Roster: roster},
 	}
 	if targets := collect.ParseCertTargets(certTargets); len(targets) > 0 {
 		collectors = append(collectors, collect.CertCollector{Targets: targets})

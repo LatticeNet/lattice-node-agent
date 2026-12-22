@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strconv"
@@ -28,7 +29,7 @@ type SocketMemEntry struct {
 }
 
 var (
-	ssUsersRe = regexp.MustCompile(`\(\("([^"]+)",pid=(\d+)`)
+	ssUsersRe = regexp.MustCompile(`\("([^"]+)",pid=(\d+)`)
 	ssSkmemRe = regexp.MustCompile(`skmem:\(([^)]+)\)`)
 )
 
@@ -72,10 +73,13 @@ func ParseSSSocketMem(raw []byte) ([]SocketMemEntry, error) {
 			Address: addr,
 			Port:    port,
 		}
-		if m := ssUsersRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		for _, m := range ssUsersRe.FindAllStringSubmatch(trimmed, -1) {
 			entry.Process = m[1]
-			if pid, err := strconv.Atoi(m[2]); err == nil {
-				entry.PID = pid
+			entry.PID, _ = strconv.Atoi(m[2])
+			// systemd keeps the socket of a socket-activated service open too;
+			// the service is the one to name.
+			if entry.PID != 1 {
+				break
 			}
 		}
 		if strings.Contains(trimmed, "skmem:") {
@@ -221,6 +225,12 @@ func (c SockMemCollector) Collect(ctx context.Context, nodeID string, at time.Ti
 	seenID := map[string]int{}
 
 	for _, e := range entries {
+		// Buffers and drops matter where packets cross a network. A proxy pool
+		// with a thousand loopback ports used to push the batch over the
+		// server's entity limit, which refused all of it.
+		if a, err := netip.ParseAddr(e.Address); err == nil && a.IsLoopback() {
+			continue
+		}
 		addrSeg := sanitizeListenerAddr(e.Address)
 		id := fmt.Sprintf("listener:%s/%s/%s/%d", nodeID, e.Proto, addrSeg, e.Port)
 		if e.Process != "" {

@@ -31,6 +31,12 @@ type CommandCache struct {
 	mu      sync.Mutex
 	runner  Runner
 	entries map[string]cachedCommand
+	once    map[string]onceResult
+}
+
+type onceResult struct {
+	value any
+	err   error
 }
 
 type cachedCommand struct {
@@ -68,6 +74,26 @@ func (c *CommandCache) Run(ctx context.Context, name string, args ...string) ([]
 	return append([]byte(nil), out...), err
 }
 
+// Once runs fn the first time key is asked for in this cycle and returns that
+// result, error included, to every later caller. Collectors run one after the
+// other, so fn may itself use the cache.
+func (c *CommandCache) Once(key string, fn func() (any, error)) (any, error) {
+	c.mu.Lock()
+	r, ok := c.once[key]
+	c.mu.Unlock()
+	if ok {
+		return r.value, r.err
+	}
+	r.value, r.err = fn()
+	c.mu.Lock()
+	if c.once == nil {
+		c.once = map[string]onceResult{}
+	}
+	c.once[key] = r
+	c.mu.Unlock()
+	return r.value, r.err
+}
+
 // Reset clears cached outputs at the start of a new cycle.
 func (c *CommandCache) Reset() {
 	if c == nil {
@@ -75,6 +101,7 @@ func (c *CommandCache) Reset() {
 	}
 	c.mu.Lock()
 	clear(c.entries)
+	clear(c.once)
 	c.mu.Unlock()
 }
 
