@@ -1,0 +1,350 @@
+package collect
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	maxEntityID = 192
+	// maxListenRanges keeps service.listen far below the server's 16 KiB fact
+	// limit; past it the fact is marked truncated.
+	maxListenRanges = 200
+	// highUDPHold is how long a UDP socket in the ephemeral range must stay
+	// bound before it is reported. ss cannot tell a listener from the socket
+	// behind an outbound QUIC connection, and those come and go every scan.
+	highUDPHold = 15 * time.Minute
+)
+
+type ownerKind int
+
+const (
+	ownerProcess ownerKind = iota // no unit and no container: a login or desktop session
+	ownerUnit
+	ownerUserUnit
+	ownerContainer
+	ownerInit
+)
+
+// owner is what a process belongs to. On cgroup v2 every process is in exactly
+// one cgroup, so every process has exactly one owner.
+type owner struct {
+	kind ownerKind
+	name string // unit name, full container id, or executable name
+	uid  string // user units and loose processes
+}
+
+type process struct {
+	pid   int
+	exe   string // base name only; the path stays on the node
+	owner owner
+}
+
+// listenSet is what one owner has bound.
+type listenSet struct {
+	Ports     []string `json:"ports"`
+	HighUDP   []string `json:"udp_high,omitempty"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+// hostView is one look at the processes and sockets of the host.
+type hostView struct {
+	processes []process
+	byPID     map[int]owner
+	sockets   map[owner][]socket
+	highUDP   map[owner][]socket
+}
+
+type socket struct {
+	proto string
+	addr  string
+	port  int
+}
+
+// Roster reads /proc and ss once per cycle for the collectors that share it.
+type Roster struct {
+	ProcRoot string // default /proc
+	SSBinary string // default ss
+	Docker   DockerFetcher
+
+	udpSince map[string]time.Time
+}
+
+func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {
+	v, err := cache.Once("roster", func() (any, error) { return r.look(ctx, at, cache) })
+	if err != nil {
+		return nil, err
+	}
+	return v.(*hostView), nil
+}
+
+func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {
+	root := r.ProcRoot
+	if root == "" {
+		root = "/proc"
+	}
+	ss := r.SSBinary
+	if ss == "" {
+		ss = "ss"
+	}
+	// Sockets first: a process that starts between the two reads is then a
+	// process without a socket, not a socket without an owner.
+	out, err := cache.Run(ctx, ss, "-tunlpmH")
+	if err != nil {
+		return nil, fmt.Errorf("run %s -tunlpmH: %w", ss, err)
+	}
+	entries, err := ParseSSSocketMem(out)
+	if err != nil {
+		return nil, err
+	}
+	processes, err := readProcesses(root)
+	if err != nil {
+		return nil, err
+	}
+
+	v := &hostView{
+		processes: processes,
+		byPID:     make(map[int]owner, len(processes)),
+		sockets:   map[owner][]socket{},
+		highUDP:   map[owner][]socket{},
+	}
+	for _, p := range processes {
+		v.byPID[p.pid] = p.owner
+	}
+	low, high := ephemeralRange(root)
+	held := map[string]time.Time{}
+	for _, e := range entries {
+		o, ok := v.byPID[e.PID]
+		// Published container ports belong to the container, and the Docker API
+		// reports them there.
+		if !ok || e.Process == "docker-proxy" {
+			continue
+		}
+		s := socket{proto: e.Proto, addr: e.Address, port: e.Port}
+		if e.Proto != "udp" || e.Port < low || e.Port > high {
+			v.sockets[o] = append(v.sockets[o], s)
+			continue
+		}
+		key := fmt.Sprintf("%d/%s/%s:%d", o.kind, o.name, s.addr, s.port)
+		since, seen := r.udpSince[key]
+		if !seen {
+			since = at
+		}
+		held[key] = since
+		if at.Sub(since) >= highUDPHold {
+			v.highUDP[o] = append(v.highUDP[o], s)
+		}
+	}
+	r.udpSince = held
+	return v, nil
+}
+
+func (v *hostView) listening(o owner, extra ...socket) listenSet {
+	ports, cut := portRanges(append(append([]socket(nil), v.sockets[o]...), extra...))
+	high, cutHigh := portRanges(v.highUDP[o])
+	return listenSet{Ports: ports, HighUDP: high, Truncated: cut || cutHigh}
+}
+
+// portRanges renders sockets as "tcp/127.0.0.1:7001" and folds neighbouring
+// ports into "tcp/127.0.0.1:20000-20999": some proxies hold a thousand ports.
+func portRanges(sockets []socket) ([]string, bool) {
+	sort.Slice(sockets, func(i, j int) bool {
+		a, b := sockets[i], sockets[j]
+		if a.proto != b.proto {
+			return a.proto < b.proto
+		}
+		if a.addr != b.addr {
+			return a.addr < b.addr
+		}
+		return a.port < b.port
+	})
+	out := []string{}
+	for i := 0; i < len(sockets); {
+		first, last := sockets[i], sockets[i].port
+		for i++; i < len(sockets); i++ {
+			n := sockets[i]
+			if n.proto != first.proto || n.addr != first.addr || n.port > last+1 {
+				break
+			}
+			last = n.port
+		}
+		if len(out) == maxListenRanges {
+			return out, true
+		}
+		addr := first.addr
+		if strings.Contains(addr, ":") {
+			addr = "[" + addr + "]"
+		}
+		entry := fmt.Sprintf("%s/%s:%d", first.proto, addr, first.port)
+		if last > first.port {
+			entry += "-" + strconv.Itoa(last)
+		}
+		out = append(out, entry)
+	}
+	return out, false
+}
+
+// reachableLocally reports whether a client on the same host can reach the
+// socket through 127.0.0.1 or ::1.
+func (s socket) reachableLocally() bool {
+	if s.addr == "*" {
+		return true
+	}
+	a, err := netip.ParseAddr(s.addr)
+	return err == nil && (a.IsLoopback() || a.IsUnspecified())
+}
+
+func ephemeralRange(root string) (int, int) {
+	raw, err := os.ReadFile(filepath.Join(root, "sys/net/ipv4/ip_local_port_range"))
+	if f := strings.Fields(string(raw)); err == nil && len(f) == 2 {
+		low, errLow := strconv.Atoi(f[0])
+		high, errHigh := strconv.Atoi(f[1])
+		if errLow == nil && errHigh == nil {
+			return low, high
+		}
+	}
+	return 32768, 60999 // the kernel's default
+}
+
+// readProcesses lists user processes with their owners. It reads the exe link,
+// cgroup, and for loose processes the uid. It never reads cmdline or environ.
+func readProcesses(root string) ([]process, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", root, err)
+	}
+	var out []process
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		exe, err := os.Readlink(filepath.Join(dir, "exe"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // a kernel thread, or it has exited
+		}
+		if err == nil {
+			exe = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
+		} else {
+			// Not root: another user's exe link is unreadable, its name is not.
+			comm, commErr := os.ReadFile(filepath.Join(dir, "comm"))
+			if commErr != nil {
+				continue
+			}
+			exe = strings.TrimSpace(string(comm))
+		}
+		cgroup, err := os.ReadFile(filepath.Join(dir, "cgroup"))
+		if err != nil {
+			continue
+		}
+		o := ownerOfCgroup(cgroupPath(string(cgroup)))
+		if o.kind == ownerProcess {
+			o.name, o.uid = exe, readUID(dir)
+		}
+		out = append(out, process{pid: pid, exe: exe, owner: o})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
+	return out, nil
+}
+
+// cgroupPath picks the v2 line of /proc/<pid>/cgroup, or systemd's own v1
+// hierarchy on a host that still mounts one.
+func cgroupPath(raw string) string {
+	v1 := ""
+	for _, line := range strings.Split(raw, "\n") {
+		if path, ok := strings.CutPrefix(line, "0::"); ok && path != "/" {
+			return path
+		}
+		if _, path, ok := strings.Cut(line, ":name=systemd:"); ok {
+			v1 = path
+		}
+	}
+	return v1
+}
+
+var containerCgroupRe = regexp.MustCompile(`(?:docker[-/]|libpod-|cri-containerd-|crio-)([0-9a-f]{64})`)
+
+func ownerOfCgroup(path string) owner {
+	if m := containerCgroupRe.FindStringSubmatch(path); m != nil {
+		return owner{kind: ownerContainer, name: m[1]}
+	}
+	if path == "/init.scope" {
+		return owner{kind: ownerInit}
+	}
+	segments := strings.Split(path, "/")
+	for i, s := range segments {
+		if !strings.HasSuffix(s, ".service") {
+			continue
+		}
+		uid, isManager := strings.CutPrefix(strings.TrimSuffix(s, ".service"), "user@")
+		if !isManager {
+			return owner{kind: ownerUnit, name: s}
+		}
+		rest := segments[i+1:]
+		for _, u := range rest {
+			if strings.HasSuffix(u, ".service") {
+				return owner{kind: ownerUserUnit, name: u, uid: uid}
+			}
+		}
+		if len(rest) == 0 || rest[0] == "init.scope" {
+			return owner{kind: ownerUnit, name: s}
+		}
+		break // a desktop application or terminal in a scope of the user manager
+	}
+	return owner{kind: ownerProcess}
+}
+
+func readUID(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, "status"))
+	if err != nil {
+		return "unknown"
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
+			if f := strings.Fields(rest); len(f) > 0 {
+				return f[0]
+			}
+		}
+	}
+	return "unknown"
+}
+
+// serviceID builds "service:<node>/<supervisor>/<part>...". A part keeps every
+// character the server's id grammar allows. When something had to be replaced
+// or cut, the id ends in a hash of the real parts, so two names that look the
+// same after replacement stay two services.
+func serviceID(nodeID, supervisor string, parts ...string) string {
+	changed := false
+	id := "service:" + nodeID + "/" + supervisor
+	for _, part := range parts {
+		if part == "" {
+			changed = true
+		}
+		id += "/" + strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("._:@-", r) {
+				return r
+			}
+			changed = true
+			return '_'
+		}, part)
+	}
+	if !changed && len(id) <= maxEntityID {
+		return id
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	suffix := "-" + hex.EncodeToString(sum[:5])
+	return truncateString(id, maxEntityID-len(suffix)) + suffix
+}

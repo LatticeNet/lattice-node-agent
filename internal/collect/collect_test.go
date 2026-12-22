@@ -235,7 +235,7 @@ func TestSchedulerCadenceHashSuppressionAndVeto(t *testing.T) {
 			sockRes = &res4[i]
 		}
 	}
-	if sockRes == nil || !sockRes.Emit || sockRes.Batch.HashOnly || len(sockRes.Batch.Entities) != 6 {
+	if sockRes == nil || !sockRes.Emit || sockRes.Batch.HashOnly || len(sockRes.Batch.Entities) != 4 { // the two loopback listeners are left out
 		t.Fatalf("expected full sockmem batch on change, got %+v", sockRes)
 	}
 
