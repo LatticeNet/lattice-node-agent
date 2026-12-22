@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
@@ -353,7 +354,7 @@ func main() {
 	flag.StringVar(&witnessLeasePubKey, "witness-lease-pubkey", os.Getenv("LATTICE_WITNESS_LEASE_PUBKEY"), "with -witness: operator Ed25519 public key (hex or base64) that signs maintenance leases; overrides the config's lease_pubkey")
 	flag.BoolVar(&printGuardManagedSHA, "guard-managed-sha", false, "print the canonical SHA-256 of the managed lattice_guard nft table and exit")
 	flag.BoolVar(&printFacts, "print-facts", false, "run the read-only host fact collectors once, print JSON batches to stdout, and exit")
-	flag.BoolVar(&cfg.ReportFacts, "report-facts", env("LATTICE_REPORT_FACTS", "0") == "1", "enable low-intrusion host fact collectors posting to /api/agent/facts (Design 34; opt-in)")
+	flag.BoolVar(&cfg.ReportFacts, "report-facts", reportFactsDefault(runtime.GOOS), "report services, containers and socket health to /api/agent/facts (on by default on Linux)")
 	flag.StringVar(&cfg.DisableCollectors, "disable-collectors", os.Getenv("LATTICE_DISABLE_COLLECTORS"), "comma-separated collector names to disable (node veto; e.g. containers,units,sockmem,kernelnet,certs)")
 	flag.StringVar(&cfg.CertTargets, "cert-targets", os.Getenv("LATTICE_CERT_TARGETS"), "comma-separated local TLS endpoints to inspect for cert expiry (host:port@sni)")
 	flag.Parse()

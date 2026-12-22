@@ -33,6 +33,16 @@ before this optional report, so a degraded collector cannot delay that work in
 the current cycle. Reported facts are low-trust input for display, drift, and
 suggestions only. They never mutate nftables or author policy.
 
+Service reporting is on by default on Linux (it was opt-in up to 0.3.12); set
+`LATTICE_REPORT_FACTS=0` or pass `-report-facts=false` to opt a node out, or
+name single collectors in `LATTICE_DISABLE_COLLECTORS`. `units` lists systemd
+services, user services and processes that belong to neither; `containers` lists
+Docker containers. Each carries its name, state and listening ports, read from
+`/proc`, `systemctl show`, `ss` and the Docker socket. Command lines, environment
+variables, unit descriptions and remote addresses are never read, and of a
+container's labels only `org.latticenet.service.{id,group,owner,repo,critical}`
+leaves the node. `lattice-agent -print-facts` prints exactly what would be sent.
+
 The same snapshot carries sshd facts for SSH Guard under `reality.sshd`: the
 effective `sshd -T` configuration (`password_authentication`,
 `pubkey_authentication`, `permit_root_login` as sshd prints it,

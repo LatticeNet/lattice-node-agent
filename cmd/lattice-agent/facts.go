@@ -13,6 +13,16 @@ import (
 
 const factReportTimeout = 10 * time.Second
 
+// reportFactsDefault turns facts on where the collectors work. A node that
+// does not report them is missing from the list of services.
+func reportFactsDefault(goos string) bool {
+	fallback := "0"
+	if goos == "linux" {
+		fallback = "1"
+	}
+	return env("LATTICE_REPORT_FACTS", fallback) == "1"
+}
+
 func buildFactScheduler(nodeID, disableCollectors, certTargets string) *collect.Scheduler {
 	var disabled []string
 	for _, part := range strings.Split(disableCollectors, ",") {
