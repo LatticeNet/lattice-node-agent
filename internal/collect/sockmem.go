@@ -29,7 +29,7 @@ type SocketMemEntry struct {
 }
 
 var (
-	ssUsersRe = regexp.MustCompile(`\(\("([^"]+)",pid=(\d+)`)
+	ssUsersRe = regexp.MustCompile(`\("([^"]+)",pid=(\d+)`)
 	ssSkmemRe = regexp.MustCompile(`skmem:\(([^)]+)\)`)
 )
 
@@ -73,10 +73,13 @@ func ParseSSSocketMem(raw []byte) ([]SocketMemEntry, error) {
 			Address: addr,
 			Port:    port,
 		}
-		if m := ssUsersRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		for _, m := range ssUsersRe.FindAllStringSubmatch(trimmed, -1) {
 			entry.Process = m[1]
-			if pid, err := strconv.Atoi(m[2]); err == nil {
-				entry.PID = pid
+			entry.PID, _ = strconv.Atoi(m[2])
+			// systemd keeps the socket of a socket-activated service open too;
+			// the service is the one to name.
+			if entry.PID != 1 {
+				break
 			}
 		}
 		if strings.Contains(trimmed, "skmem:") {

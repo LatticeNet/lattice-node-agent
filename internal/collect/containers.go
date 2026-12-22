@@ -183,11 +183,13 @@ var containerActive = map[string]string{
 
 var containerExitRe = regexp.MustCompile(`^(?:Exited|Restarting) \((\d+)\)`)
 
-// state is that of the replica that needs attention most.
+// state is that of the replica that needs attention most. A replica that died
+// while others run does not make the service stopped: it stays active, with the
+// failure in result and the numbers in count and replicas.
 func (g containerGroup) state() serviceState {
 	urgency := map[string]int{"inactive": 1, "deactivating": 1, "active": 2, "activating": 3, "failed": 4}
 	var worst serviceState
-	running := 0
+	running, died := 0, 0
 	for _, c := range g.members {
 		s := serviceState{Active: containerActive[c.State], Sub: truncateString(c.State, 32)}
 		if s.Active == "active" {
@@ -198,6 +200,9 @@ func (g containerGroup) state() serviceState {
 		}
 		if m := containerExitRe.FindStringSubmatch(c.Status); m != nil {
 			s.ExitCode, _ = strconv.Atoi(m[1])
+			if s.Active == "inactive" && s.ExitCode != 0 {
+				died = s.ExitCode
+			}
 		}
 		if worst.Sub == "" || urgency[s.Active] > urgency[worst.Active] ||
 			(urgency[s.Active] == urgency[worst.Active] && worst.Result == "" && s.Result != "") {
@@ -205,7 +210,10 @@ func (g containerGroup) state() serviceState {
 		}
 	}
 	if len(g.members) > 1 {
-		worst.Count = running
+		worst.Count, worst.Replicas = running, len(g.members)
+		if worst.Active == "active" && worst.Result == "" && died != 0 {
+			worst.Result, worst.ExitCode = "exit-code", died
+		}
 	}
 	return worst
 }
@@ -235,6 +243,7 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 		return model.FactBatch{}, err
 	}
 	b := newServiceBatch(nodeID, c.Name(), at)
+	listed := map[string]bool{}
 	for _, g := range groupContainers(nodeID, list) {
 		labels := map[string]string{
 			"supervisor": "container", "image": g.members[0].Image,
@@ -250,10 +259,20 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 		// in ss under its own cgroup.
 		sockets := g.published()
 		for _, m := range g.members {
+			listed[m.ID] = true
 			sockets = append(sockets, view.sockets[owner{kind: ownerContainer, name: m.ID}]...)
 		}
-		ports, cut := portRanges(sockets)
-		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, g.state(), listenSet{Ports: ports, Truncated: cut})
+		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, g.state(), newListenSet(sockets, nil))
+	}
+	// Podman, containerd or a second Docker daemon: known by its processes only.
+	for _, o := range view.owners(ownerContainer) {
+		if listed[o.name] {
+			continue
+		}
+		name := truncateString(o.name, 12)
+		b.add(serviceID(nodeID, "container", name), name,
+			map[string]string{"supervisor": "container", "exe": view.first[o].exe},
+			serviceSpec{Supervisor: "container"}, serviceState{Active: "active", Sub: "running"}, view.listening(o))
 	}
 	return b.batch()
 }

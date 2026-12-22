@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 )
@@ -301,6 +302,9 @@ var (
 	realmConfigGlobs = []string{"/etc/realm/*.toml"}
 )
 
+// maxLinks and maxServices together stay inside the server's 1024 edges.
+const maxLinks = 500
+
 func (f FrontConfigs) read(globs []string) [][]byte {
 	readFile, glob := f.ReadFile, f.Glob
 	if readFile == nil {
@@ -325,11 +329,8 @@ func (f FrontConfigs) read(globs []string) [][]byte {
 // edges links nginx and realm to the local services they forward to.
 func (f FrontConfigs) edges(nodeID string, view *hostView, containers []containerGroup) []model.GraphEdge {
 	byPort := map[int]string{}
-	for o, sockets := range view.sockets {
-		if o.kind != ownerUnit {
-			continue
-		}
-		for _, s := range sockets {
+	for _, o := range view.owners(ownerUnit) {
+		for _, s := range view.sockets[o] {
 			if s.proto == "tcp" && s.reachableLocally() {
 				byPort[s.port] = serviceID(nodeID, "systemd", o.name)
 			}
@@ -363,7 +364,7 @@ func (f FrontConfigs) edges(nodeID string, view *hostView, containers []containe
 		for _, e := range found {
 			to := byPort[e.TargetPort]
 			key := fmt.Sprintf("%s|%s|%s|%s|%d", from, to, e.SourceAddr, e.ServerName, e.TargetPort)
-			if to == "" || to == from || !isLoopbackHost(e.TargetHost) || seen[key] {
+			if to == "" || to == from || !isLoopbackHost(e.TargetHost) || seen[key] || len(out) == maxLinks {
 				continue
 			}
 			seen[key] = true
@@ -420,6 +421,9 @@ func sanitizeEntitySegment(s string) string {
 func truncateString(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
 	}
 	return s[:max]
 }

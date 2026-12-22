@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,9 +21,9 @@ import (
 
 const (
 	maxEntityID = 192
-	// maxListenRanges keeps service.listen far below the server's 16 KiB fact
-	// limit; past it the fact is marked truncated.
-	maxListenRanges = 200
+	// maxListenRanges, for both lists of service.listen together, keeps the
+	// fact below the server's 16 KiB limit; past it the fact says truncated.
+	maxListenRanges = 160
 	// highUDPHold is how long a UDP socket in the ephemeral range must stay
 	// bound before it is reported. ss cannot tell a listener from the socket
 	// behind an outbound QUIC connection, and those come and go every scan.
@@ -63,6 +65,8 @@ type listenSet struct {
 type hostView struct {
 	processes []process
 	byPID     map[int]owner
+	first     map[owner]process // the lowest pid, usually the parent
+	lasting   map[owner]int     // processes that were there one scan ago
 	sockets   map[owner][]socket
 	highUDP   map[owner][]socket
 }
@@ -80,6 +84,7 @@ type Roster struct {
 	Docker   DockerFetcher
 
 	udpSince map[string]time.Time
+	lastPIDs map[int]string // executable by pid, one scan ago
 }
 
 func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {
@@ -117,12 +122,23 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 	v := &hostView{
 		processes: processes,
 		byPID:     make(map[int]owner, len(processes)),
+		first:     map[owner]process{},
+		lasting:   map[owner]int{},
 		sockets:   map[owner][]socket{},
 		highUDP:   map[owner][]socket{},
 	}
-	for _, p := range processes {
+	pids := make(map[int]string, len(processes))
+	for _, p := range processes { // by pid
 		v.byPID[p.pid] = p.owner
+		pids[p.pid] = p.exe
+		if _, ok := v.first[p.owner]; !ok {
+			v.first[p.owner] = p
+		}
+		if r.lastPIDs == nil || r.lastPIDs[p.pid] == p.exe {
+			v.lasting[p.owner]++
+		}
 	}
+	r.lastPIDs = pids
 	low, high := ephemeralRange(root)
 	held := map[string]time.Time{}
 	for _, e := range entries {
@@ -151,15 +167,34 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 	return v, nil
 }
 
-func (v *hostView) listening(o owner, extra ...socket) listenSet {
-	ports, cut := portRanges(append(append([]socket(nil), v.sockets[o]...), extra...))
-	high, cutHigh := portRanges(v.highUDP[o])
+// owners lists the owners of one kind in a fixed order.
+func (v *hostView) owners(kind ownerKind) []owner {
+	var out []owner
+	for o := range v.first {
+		if o.kind == kind {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b owner) int {
+		return cmp.Or(cmp.Compare(a.uid, b.uid), cmp.Compare(a.name, b.name))
+	})
+	return out
+}
+
+func (v *hostView) listening(o owner) listenSet {
+	return newListenSet(v.sockets[o], v.highUDP[o])
+}
+
+func newListenSet(sockets, highUDP []socket) listenSet {
+	ports, cut := portRanges(sockets, maxListenRanges)
+	high, cutHigh := portRanges(highUDP, maxListenRanges-len(ports))
 	return listenSet{Ports: ports, HighUDP: high, Truncated: cut || cutHigh}
 }
 
 // portRanges renders sockets as "tcp/127.0.0.1:7001" and folds neighbouring
 // ports into "tcp/127.0.0.1:20000-20999": some proxies hold a thousand ports.
-func portRanges(sockets []socket) ([]string, bool) {
+func portRanges(sockets []socket, limit int) ([]string, bool) {
+	sockets = slices.Clone(sockets)
 	sort.Slice(sockets, func(i, j int) bool {
 		a, b := sockets[i], sockets[j]
 		if a.proto != b.proto {
@@ -180,7 +215,7 @@ func portRanges(sockets []socket) ([]string, bool) {
 			}
 			last = n.port
 		}
-		if len(out) == maxListenRanges {
+		if len(out) == limit {
 			return out, true
 		}
 		addr := first.addr
@@ -250,6 +285,8 @@ func readProcesses(root string) ([]process, error) {
 		if err != nil {
 			continue
 		}
+		// Any bytes can be a file name, and the server takes only UTF-8.
+		exe = strings.ToValidUTF8(exe, "_")
 		o := ownerOfCgroup(cgroupPath(string(cgroup)))
 		if o.kind == ownerProcess {
 			o.name, o.uid = exe, readUID(dir)

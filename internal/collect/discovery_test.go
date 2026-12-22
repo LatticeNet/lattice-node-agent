@@ -27,8 +27,21 @@ var (
 	testGraphLabelKeyRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 )
 
+// assertValidGraphBatch applies the server's limits to what the server reads,
+// which is the batch after JSON: one item over a limit refuses the whole batch.
 func assertValidGraphBatch(t *testing.T, batch model.FactBatch) {
 	t.Helper()
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch = model.FactBatch{}
+	if err := json.Unmarshal(raw, &batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Entities) > 512 || len(batch.Edges) > 1024 || len(batch.Facts) > 2048 {
+		t.Fatalf("%d entities, %d edges, %d facts exceed the server's limits", len(batch.Entities), len(batch.Edges), len(batch.Facts))
+	}
 	for _, e := range batch.Entities {
 		if !testGraphIdentRe.MatchString(e.ID) {
 			t.Fatalf("entity ID %q violates server identRe", e.ID)
@@ -58,6 +71,9 @@ func assertValidGraphBatch(t *testing.T, batch model.FactBatch) {
 	for _, f := range batch.Facts {
 		if !testGraphIdentRe.MatchString(f.Entity) {
 			t.Fatalf("fact entity %q violates server identRe", f.Entity)
+		}
+		if len(f.Value) > 16<<10 {
+			t.Fatalf("%s of %s is %d bytes", f.Key, f.Entity, len(f.Value))
 		}
 	}
 }

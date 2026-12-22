@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,7 +32,9 @@ type host struct {
 	proc      string
 	ss        string
 	list      string
+	unitFiles string
 	show      string
+	fail      map[string]error
 	docker    string
 	dockerErr error
 	files     map[string]string
@@ -41,7 +44,7 @@ type host struct {
 }
 
 func newHost(t *testing.T, processes ...fakeProcess) *host {
-	h := &host{t: t, proc: t.TempDir(), calls: map[string]int{}, files: map[string]string{}}
+	h := &host{t: t, proc: t.TempDir(), calls: map[string]int{}, files: map[string]string{}, fail: map[string]error{}}
 	h.write("sys/net/ipv4/ip_local_port_range", "32768\t60999\n")
 	for _, p := range processes {
 		h.start(p)
@@ -96,11 +99,16 @@ func (h *host) run(_ context.Context, name string, args ...string) ([]byte, erro
 		key = args[0]
 	}
 	h.calls[key]++
+	if err := h.fail[key]; err != nil {
+		return nil, err
+	}
 	switch key {
 	case "ss":
 		return []byte(h.ss), nil
 	case "list-units":
 		return []byte(h.list), nil
+	case "list-unit-files":
+		return []byte(h.unitFiles), nil
 	case "show":
 		joined := strings.Join(args, " ")
 		for _, property := range []string{"ExecStart", "Environment", "StatusText", "Description"} {
@@ -252,11 +260,12 @@ dnsproxy-2096.service loaded active running b
 bark-server.service loaded active running c
 spark-master.service loaded activating auto-restart d
 certbot.service loaded failed failed e
-sing-box.service loaded inactive dead f
 apt-daily.service loaded inactive dead g
 e2scrub_reap.service loaded active exited h
 missing.service not-found inactive dead missing.service
 `
+	// systemd has forgotten sing-box: stopped and disabled.
+	h.unitFiles = "sing-box.service disabled enabled\nlattice-agent.service enabled enabled\ndbus-org.example.service alias -\ngetty@.service enabled enabled\nold.service masked enabled\n"
 	h.show = shown("lattice-agent.service", "active", "running", "/etc/systemd/system/lattice-agent.service", "MainPID=10", "UnitFileState=enabled", "Result=success", "ActiveEnterTimestamp=Tue 2026-12-22 08:30:00 UTC") +
 		shown("dnsproxy-server.service", "active", "running", "/etc/systemd/system/dnsproxy-server.service", "MainPID=20") +
 		shown("dnsproxy-2096.service", "active", "running", "/etc/systemd/system/dnsproxy-2096.service", "MainPID=21") +
@@ -294,7 +303,7 @@ missing.service not-found inactive dead missing.service
 	if exe := got[unit+"bark-server.service"].Labels["exe"]; exe != "bark-server_linux_amd64_v4" {
 		t.Errorf("the executable name must not be cut at 15 characters, got %q", exe)
 	}
-	if s := got[unit+"spark-master.service"].state; s.Restarts != 140084 || s.Sub != "auto-restart" || s.Result != "exit-code" {
+	if s := got[unit+"spark-master.service"].state; s.Restarts != 140000 || s.Sub != "auto-restart" || s.Result != "exit-code" {
 		t.Errorf("crash loop: %+v", s)
 	}
 	if s := got[unit+"certbot.service"]; s.spec.Origin != "package" || s.state.Active != "failed" {
@@ -355,7 +364,7 @@ func TestAThousandPortsStayOneFact(t *testing.T) {
 	for port := 1; port < 1000; port += 2 {
 		scattered = append(scattered, socket{"tcp", "0.0.0.0", port})
 	}
-	if ports, cut := portRanges(scattered); len(ports) != maxListenRanges || !cut {
+	if ports, cut := portRanges(scattered, maxListenRanges); len(ports) != maxListenRanges || !cut {
 		t.Errorf("got %d ranges, cut %v", len(ports), cut)
 	}
 }
@@ -428,7 +437,7 @@ tcp LISTEN 0 4096 0.0.0.0:9100 0.0.0.0:* users:(("hostnet",pid=13,fd=3))
 	if e := got["service:node-1/container/node-exporter"]; e.state != (serviceState{Active: "activating", Sub: "restarting", ExitCode: 1}) || fmt.Sprint(e.listen.Ports) != "[tcp/0.0.0.0:9100]" {
 		t.Errorf("a crash-looping container on the host network: %+v", e)
 	}
-	if w := got["service:node-1/compose/p/web"]; w.Name != "web" || w.state != (serviceState{Active: "active", Sub: "running", Result: "unhealthy", Count: 2}) {
+	if w := got["service:node-1/compose/p/web"]; w.Name != "web" || w.state != (serviceState{Active: "active", Sub: "running", Result: "unhealthy", Count: 2, Replicas: 2}) {
 		t.Errorf("two replicas are one service, and the unhealthy one shows: %+v", w)
 	}
 	if s := got["service:node-1/container/hello"].state; s.Active != "inactive" || s.ExitCode != 137 {
@@ -494,5 +503,207 @@ tcp LISTEN 0 4096 127.0.0.1:18082 0.0.0.0:* users:(("xray",pid=11,fd=4))
 		if !ports[want] {
 			t.Errorf("missing link %q in %v", want, ports)
 		}
+	}
+}
+
+func hashOf(t *testing.T, h *host, at time.Time) string {
+	t.Helper()
+	batch, err := h.units.Collect(context.Background(), "node-1", at, NewCommandCache(h.run))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertValidGraphBatch(t, batch)
+	hash, err := CanonicalHash(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hash
+}
+
+func TestAnOddHostDoesNotGetItsBatchRefused(t *testing.T) {
+	h := newHost(t, fakeProcess{pid: 5, exe: "/tmp/" + strings.Repeat("\xff", 120), cgroup: "/user.slice/user-0.slice/session-1.scope"},
+		fakeProcess{pid: 6, exe: "/tmp/" + strings.Repeat("账", 80), cgroup: "/user.slice/user-0.slice/session-1.scope"},
+		fakeProcess{pid: 9, exe: "/usr/bin/dockerd", cgroup: "/system.slice/docker.service"})
+	for i := range 700 {
+		state, sub := "inactive", "dead"
+		if i >= 600 {
+			state, sub = "failed", "failed"
+		}
+		name := fmt.Sprintf("job@%d.service", i)
+		h.list += name + " loaded " + state + " " + sub + " x\n"
+		h.show += shown(name, state, sub, "/etc/systemd/system/job@.service")
+	}
+	var list []string
+	for i := range 700 {
+		state := "exited"
+		if i >= 600 {
+			state = "running"
+		}
+		list = append(list, fmt.Sprintf(`{"Id":"%064d","Names":["/c%d"],"State":"%s","Status":"x"}`, i, i, state))
+	}
+	h.docker = "[" + strings.Join(list, ",") + "]"
+	units, containers, unitsErr, err := h.scan(scanTime)
+	if unitsErr != nil || err != nil {
+		t.Fatal(unitsErr, err)
+	}
+	if len(units) != maxServices || len(containers) != maxServices {
+		t.Errorf("got %d units and %d containers", len(units), len(containers))
+	}
+	for i := 600; i < 700; i++ {
+		if units[fmt.Sprintf("service:node-1/systemd/job@%d.service", i)].ID == "" || containers[fmt.Sprintf("service:node-1/container/c%d", i)].ID == "" {
+			t.Fatalf("number %d failed or runs and was cut in favour of a stopped one", i)
+		}
+	}
+
+	var low, high []socket
+	for port := 1; port < 2000; port += 2 {
+		s := socket{"tcp", "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff%enp0s31f6abcdefg", 20000 + port}
+		low, high = append(low, s), append(high, s)
+	}
+	full := newListenSet(low, high)
+	half := newListenSet(low[:maxListenRanges/2], high)
+	for _, l := range []listenSet{full, half} {
+		if raw, _ := json.Marshal(l); len(raw) > 16<<10 || !l.Truncated || len(l.Ports)+len(l.HighUDP) != maxListenRanges {
+			t.Errorf("%d bytes, truncated %v, %d + %d ranges", len(raw), l.Truncated, len(l.Ports), len(l.HighUDP))
+		}
+	}
+}
+
+func TestAStoppedServiceStaysListedAsStopped(t *testing.T) {
+	h := newHost(t, fakeProcess{pid: 10, exe: "/usr/sbin/nginx", cgroup: "/system.slice/nginx.service"},
+		fakeProcess{pid: 11, exe: "/opt/orphan", cgroup: "/system.slice/orphan.service"})
+	h.ss = "tcp LISTEN 0 4096 0.0.0.0:6666 0.0.0.0:* users:((\"orphan\",pid=11,fd=3))\n"
+	nginx := func(active, sub string) {
+		h.list = "nginx.service loaded " + active + " " + sub + " x\norphan.service not-found active running orphan.service\n"
+		h.show = shown("nginx.service", active, sub, "/usr/lib/systemd/system/nginx.service", "UnitFileState=enabled", "Type=forking") +
+			shown("orphan.service", "active", "running", "", "LoadState=not-found")
+	}
+	nginx("active", "running")
+	got, _, err, _ := h.scan(scanTime)
+	if err != nil || got["service:node-1/systemd/nginx.service"].state.Active != "active" {
+		t.Fatal(got, err)
+	}
+	if o := got["service:node-1/systemd/orphan.service"]; fmt.Sprint(o.listen.Ports) != "[tcp/0.0.0.0:6666]" || o.spec.Origin != "" {
+		t.Errorf("a unit that outlived its file: %+v", o)
+	}
+
+	nginx("inactive", "dead")
+	if err := os.RemoveAll(filepath.Join(h.proc, "10")); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err, _ = h.scan(scanTime.Add(time.Minute))
+	if s, ok := got["service:node-1/systemd/nginx.service"]; err != nil || !ok || s.state.Active != "inactive" {
+		t.Errorf("after systemctl stop: %+v, err %v", s, err)
+	}
+}
+
+func TestAFailedCommandIsNotAnEmptyHost(t *testing.T) {
+	for _, command := range []string{"ss", "list-units", "list-unit-files", "show"} {
+		h := newHost(t, fakeProcess{pid: 10, exe: "/bin/a", cgroup: "/system.slice/a.service"})
+		h.list, h.show = "a.service loaded active running a\n", shown("a.service", "active", "running", "/etc/systemd/system/a.service")
+		h.fail[command] = errors.New("timeout")
+		if _, _, err, _ := h.scan(scanTime); err == nil {
+			t.Errorf("%s failed and the collector reported success", command)
+		}
+		delete(h.fail, command)
+		if got, _, err, _ := h.scan(scanTime.Add(time.Minute)); err != nil || len(got) != 1 {
+			t.Errorf("after %s recovered: %v, %v", command, keys(got), err)
+		}
+	}
+}
+
+func TestAHostWithoutSystemdStillListsProcesses(t *testing.T) {
+	h := newHost(t, fakeProcess{pid: 10, exe: "/usr/sbin/dropbear", cgroup: "/"})
+	h.fail["list-units"] = &exec.Error{Name: "systemctl", Err: exec.ErrNotFound}
+	got, _, err, _ := h.scan(scanTime)
+	if _, ok := got["service:node-1/process/0/dropbear"]; err != nil || !ok {
+		t.Errorf("got %v, err %v", keys(got), err)
+	}
+}
+
+func TestAnUnchangedHostHasOneHash(t *testing.T) {
+	shell := "/user.slice/user-0.slice/session-1.scope"
+	h := newHost(t,
+		fakeProcess{pid: 10, exe: "/usr/sbin/nginx", cgroup: "/system.slice/nginx.service"},
+		fakeProcess{pid: 11, exe: "/bin/a", cgroup: "/system.slice/a.service"},
+		fakeProcess{pid: 12, exe: "/bin/b", cgroup: "/system.slice/b.service"},
+		fakeProcess{pid: 20, exe: "/bin/bash", cgroup: shell},
+	)
+	h.ss = `tcp LISTEN 0 4096 127.0.0.1:8080 0.0.0.0:* users:(("a",pid=11,fd=3))
+tcp LISTEN 0 4096 [::1]:8080 [::]:* users:(("b",pid=12,fd=3))
+`
+	h.files["/etc/nginx/conf.d/x.conf"] = "server {\n listen 80;\n location / { proxy_pass http://127.0.0.1:8080; }\n}\n"
+	describe := func(restarts int) {
+		h.list, h.show = "", ""
+		for _, u := range []string{"nginx", "a", "b"} {
+			h.list += u + ".service loaded active running x\n"
+			h.show += shown(u+".service", "active", "running", "/etc/systemd/system/"+u+".service")
+		}
+		h.list += "loop.service loaded activating auto-restart x\n"
+		h.show += shown("loop.service", "activating", "auto-restart", "/etc/systemd/system/loop.service", "NRestarts="+strconv.Itoa(restarts))
+	}
+	describe(140084)
+	want := hashOf(t, h, scanTime)
+	for i := 1; i <= 30; i++ {
+		describe(140084 + 6*i)
+		h.start(fakeProcess{pid: 100 + i, exe: "/usr/bin/ls", cgroup: shell}) // a new command each minute
+		if i > 1 {
+			if err := os.RemoveAll(filepath.Join(h.proc, strconv.Itoa(99+i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := hashOf(t, h, scanTime.Add(time.Duration(i)*time.Minute)); got != want {
+			t.Fatalf("scan %d has another hash, though nothing worth reporting changed", i)
+		}
+	}
+
+	h.ss += "tcp LISTEN 0 4096 0.0.0.0:9009 0.0.0.0:* users:((\"croc\",pid=200,fd=3))\n"
+	h.start(fakeProcess{pid: 200, exe: "/usr/bin/croc", cgroup: shell})
+	if hashOf(t, h, scanTime.Add(31*time.Minute)) == want {
+		t.Error("a loose process that opens a port must be reported at once")
+	}
+}
+
+func TestAClockSetBackDoesNotFreezeTheState(t *testing.T) {
+	h := newHost(t, fakeProcess{pid: 10, exe: "/bin/a", cgroup: "/system.slice/a.service"})
+	h.list, h.show = "a.service loaded active running a\n", shown("a.service", "active", "running", "/etc/systemd/system/a.service")
+	h.scan(scanTime)
+	h.scan(scanTime.Add(-3 * time.Hour))
+	if h.calls["show"] != 2 {
+		t.Errorf("systemctl show ran %d times, want 2", h.calls["show"])
+	}
+}
+
+func TestWhatDockerDoesNotKnowIsStillListed(t *testing.T) {
+	id := strings.Repeat("cd", 32)
+	h := newHost(t,
+		fakeProcess{pid: 1, exe: "/usr/lib/systemd/systemd", cgroup: "/init.scope"},
+		fakeProcess{pid: 10, exe: "/usr/sbin/sshd", cgroup: "/system.slice/ssh.service"},
+		fakeProcess{pid: 11, exe: "/app/web", cgroup: "/machine.slice/libpod-" + id + ".scope"},
+	)
+	h.ss = `tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("systemd",pid=1,fd=60),("sshd",pid=10,fd=3))
+tcp LISTEN 0 4096 0.0.0.0:9090 0.0.0.0:* users:(("systemd",pid=1,fd=61))
+tcp LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("web",pid=11,fd=3))
+`
+	h.list, h.show = "ssh.service loaded active running a\n", shown("ssh.service", "active", "running", "/usr/lib/systemd/system/ssh.service")
+	units, containers, err, containersErr := h.scan(scanTime)
+	if err != nil || containersErr != nil {
+		t.Fatal(err, containersErr)
+	}
+	for id, want := range map[string]string{"ssh.service": "[tcp/0.0.0.0:22]", "init.scope": "[tcp/0.0.0.0:9090]"} {
+		if got := fmt.Sprint(units["service:node-1/systemd/"+id].listen.Ports); got != want {
+			t.Errorf("%s listens on %s, want %s", id, got, want)
+		}
+	}
+	if c := containers["service:node-1/container/cdcdcdcdcdcd"]; fmt.Sprint(c.listen.Ports) != "[tcp/0.0.0.0:8443]" || c.Labels["exe"] != "web" {
+		t.Errorf("podman container: %+v", c)
+	}
+}
+
+func TestDeadReplicasShow(t *testing.T) {
+	g := containerGroup{members: []DockerContainerSummary{
+		{State: "running", Status: "Up 2 days"}, {State: "exited", Status: "Exited (137) 1 hour ago"}, {State: "exited", Status: "Exited (137) 1 hour ago"}}}
+	if got, want := g.state(), (serviceState{Active: "active", Sub: "running", Result: "exit-code", ExitCode: 137, Count: 1, Replicas: 3}); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
