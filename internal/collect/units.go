@@ -26,6 +26,9 @@ const (
 	// maxServices is below the server's 512 entities per batch, which refuses
 	// a larger batch whole.
 	maxServices = 500
+	// maxListenBytes is what all service.listen facts of a batch may take of
+	// the 2 MiB the server accepts. The largest batch seen is 0.1 MB.
+	maxListenBytes = 1 << 20
 
 	unitProperties = "Id,LoadState,ActiveState,SubState,Result,UnitFileState,NRestarts,FragmentPath,MainPID,ActiveEnterTimestamp,Type"
 )
@@ -328,9 +331,16 @@ func (b *serviceBatch) batch() (model.FactBatch, error) {
 		b.services = b.services[:maxServices]
 	}
 	kept := make(map[string]bool, len(b.services))
+	listenBytes := 0
 	for _, s := range b.services {
 		id := s.entity.ID
 		kept[id] = true
+		for _, p := range slices.Concat(s.listen.Ports, s.listen.HighUDP) {
+			listenBytes += len(p) + 3
+		}
+		if listenBytes > maxListenBytes {
+			s.listen = listenSet{Ports: []string{}, Truncated: true}
+		}
 		b.out.Entities = append(b.out.Entities, s.entity)
 		b.out.Edges = append(b.out.Edges, model.GraphEdge{From: id, To: "node:" + b.out.NodeID, Rel: "runs_on"})
 		for _, f := range []struct {

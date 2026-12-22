@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -83,14 +84,26 @@ func FetchDockerContainersUnix(ctx context.Context, socketPath string) ([]byte, 
 	return io.ReadAll(io.LimitReader(resp.Body, maxDockerResponseBytes))
 }
 
-// containers lists the host's containers, or nothing when no Docker daemon
-// runs. The daemon has to be running already: where Docker is started by its
-// socket, connecting would start it.
+// dockerContainerDir is where Docker keeps its containers by default.
+const dockerContainerDir = "/var/lib/docker/containers"
+
+// containers lists the host's containers. The daemon has to be running already:
+// where Docker is started by its socket, connecting would start it. A host that
+// has containers and no running daemon is an error, not a host without
+// containers, so that the server shows them as unknown instead of dropping them.
 func (r *Roster) containers(ctx context.Context, cache *CommandCache, view *hostView) ([]DockerContainerSummary, error) {
 	v, err := cache.Once("containers", func() (any, error) {
 		if !view.runs("dockerd") {
+			dir := r.DockerDir
+			if dir == "" {
+				dir = dockerContainerDir
+			}
+			if left, _ := os.ReadDir(dir); r.hadDocker || len(left) > 0 {
+				return nil, errors.New("list containers: Docker is not running")
+			}
 			return []DockerContainerSummary(nil), nil
 		}
+		r.hadDocker = true
 		fetch := r.Docker
 		if fetch == nil {
 			fetch = func(ctx context.Context) ([]byte, error) { return FetchDockerContainersUnix(ctx, defaultDockerSocket) }
