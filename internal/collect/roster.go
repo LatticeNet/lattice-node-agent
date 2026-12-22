@@ -246,7 +246,7 @@ func (s socket) reachableLocally() bool {
 }
 
 func ephemeralRange(root string) (int, int) {
-	raw, err := os.ReadFile(filepath.Join(root, "sys/net/ipv4/ip_local_port_range"))
+	raw, err := os.ReadFile(filepath.Join(root, "sys/net/ipv4/ip_local_port_range")) // #nosec G304 -- a fixed file under /proc
 	if f := strings.Fields(string(raw)); err == nil && len(f) == 2 {
 		low, errLow := strconv.Atoi(f[0])
 		high, errHigh := strconv.Atoi(f[1])
@@ -279,13 +279,13 @@ func readProcesses(root string) ([]process, error) {
 			exe = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
 		} else {
 			// Not root: another user's exe link is unreadable, its name is not.
-			comm, commErr := os.ReadFile(filepath.Join(dir, "comm"))
+			comm, commErr := os.ReadFile(filepath.Join(dir, "comm")) // #nosec G304 -- a fixed file of a numeric pid under /proc
 			if commErr != nil {
 				continue
 			}
 			exe = strings.TrimSpace(string(comm))
 		}
-		cgroup, err := os.ReadFile(filepath.Join(dir, "cgroup"))
+		cgroup, err := os.ReadFile(filepath.Join(dir, "cgroup")) // #nosec G304 -- a fixed file of a numeric pid under /proc
 		if err != nil {
 			continue
 		}
@@ -349,7 +349,7 @@ func ownerOfCgroup(path string) owner {
 }
 
 func readUID(dir string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, "status"))
+	raw, err := os.ReadFile(filepath.Join(dir, "status")) // #nosec G304 -- a fixed file of a numeric pid under /proc
 	if err != nil {
 		return "unknown"
 	}
