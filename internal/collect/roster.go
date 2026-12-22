@@ -20,7 +20,9 @@ import (
 )
 
 const (
-	maxEntityID = 192
+	// maxEntityID is below the server's 192, because the server replaces the
+	// node's old name in an id with a longer one after a rekey.
+	maxEntityID = 160
 	// maxListenRanges, for both lists of service.listen together, keeps the
 	// fact below the server's 16 KiB limit; past it the fact says truncated.
 	maxListenRanges = 160
@@ -79,12 +81,14 @@ type socket struct {
 
 // Roster reads /proc and ss once per cycle for the collectors that share it.
 type Roster struct {
-	ProcRoot string // default /proc
-	SSBinary string // default ss
-	Docker   DockerFetcher
+	ProcRoot  string // default /proc
+	SSBinary  string // default ss
+	Docker    DockerFetcher
+	DockerDir string // default /var/lib/docker/containers
 
-	udpSince map[string]time.Time
-	lastPIDs map[int]string // executable by pid, one scan ago
+	udpSince  map[string]time.Time
+	lastPIDs  map[int]string // executable by pid, one scan ago
+	hadDocker bool           // a daemon with its data elsewhere
 }
 
 func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {

@@ -49,7 +49,7 @@ func newHost(t *testing.T, processes ...fakeProcess) *host {
 	for _, p := range processes {
 		h.start(p)
 	}
-	h.roster = &Roster{ProcRoot: h.proc, Docker: func(context.Context) ([]byte, error) {
+	h.roster = &Roster{ProcRoot: h.proc, DockerDir: filepath.Join(h.proc, "containers"), Docker: func(context.Context) ([]byte, error) {
 		h.calls["docker"]++
 		return []byte(h.docker), h.dockerErr
 	}}
@@ -705,5 +705,59 @@ func TestDeadReplicasShow(t *testing.T) {
 		{State: "running", Status: "Up 2 days"}, {State: "exited", Status: "Exited (137) 1 hour ago"}, {State: "exited", Status: "Exited (137) 1 hour ago"}}}
 	if got, want := g.state(), (serviceState{Active: "active", Sub: "running", Result: "exit-code", ExitCode: 137, Count: 1, Replicas: 3}); got != want {
 		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestAStoppedDockerDoesNotReadAsNoContainers(t *testing.T) {
+	unit := fakeProcess{pid: 10, exe: "/bin/a", cgroup: "/system.slice/a.service"}
+	daemon := fakeProcess{pid: 11, exe: "/usr/bin/dockerd", cgroup: "/system.slice/docker.service"}
+	start := func(processes ...fakeProcess) *host {
+		h := newHost(t, processes...)
+		h.docker = `[{"Id":"` + strings.Repeat("01", 32) + `","Names":["/web"],"State":"running","Status":"Up"}]`
+		h.list, h.show = "a.service loaded active running a\n", shown("a.service", "active", "running", "/etc/systemd/system/a.service")
+		return h
+	}
+
+	h := start(unit, daemon)
+	if _, got, _, err := h.scan(scanTime); err != nil || len(got) != 1 {
+		t.Fatal(keys(got), err)
+	}
+	if err := os.RemoveAll(filepath.Join(h.proc, "11")); err != nil {
+		t.Fatal(err)
+	}
+	if units, _, unitsErr, err := h.scan(scanTime.Add(time.Minute)); err == nil || unitsErr != nil || len(units) != 1 {
+		t.Errorf("Docker died: containers err %v, units %v (%v)", err, keys(units), unitsErr)
+	}
+	h.start(daemon)
+	if _, got, _, err := h.scan(scanTime.Add(2 * time.Minute)); err != nil || len(got) != 1 {
+		t.Errorf("Docker came back: %v, %v", keys(got), err)
+	}
+
+	h = start(unit) // the agent restarted while Docker was down
+	h.write("containers/"+strings.Repeat("01", 32)+"/config.v2.json", "{}")
+	if _, _, _, err := h.scan(scanTime); err == nil {
+		t.Error("containers on disk and no daemon must not report an empty host")
+	}
+}
+
+func TestABatchStaysBelowTheServersBodyLimit(t *testing.T) {
+	b := newServiceBatch("node-1", "units", scanTime)
+	var sockets []socket
+	for port := 1; port < 2*maxListenRanges; port += 2 {
+		sockets = append(sockets, socket{"tcp", "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff", 20000 + port})
+	}
+	for i := range maxServices {
+		name := fmt.Sprintf("s%d.service", i)
+		b.add(serviceID("node-1", "systemd", name), name, map[string]string{}, serviceSpec{}, serviceState{Active: "active"}, newListenSet(sockets, nil))
+	}
+	batch, err := b.batch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(batch)
+	got := services(t, batch)
+	first, last := got["service:node-1/systemd/s0.service"].listen, got[fmt.Sprintf("service:node-1/systemd/s%d.service", maxServices-1)].listen
+	if len(raw) > 2<<20 || len(got) != maxServices || len(first.Ports) != maxListenRanges || len(last.Ports) != 0 || !last.Truncated {
+		t.Errorf("%d bytes, %d services, first %d ports, last %+v", len(raw), len(got), len(first.Ports), last)
 	}
 }
