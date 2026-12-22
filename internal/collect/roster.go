@@ -20,7 +20,9 @@ import (
 )
 
 const (
-	maxEntityID = 192
+	// maxEntityID is below the server's 192, because the server replaces the
+	// node's old name in an id with a longer one after a rekey.
+	maxEntityID = 160
 	// maxListenRanges, for both lists of service.listen together, keeps the
 	// fact below the server's 16 KiB limit; past it the fact says truncated.
 	maxListenRanges = 160
