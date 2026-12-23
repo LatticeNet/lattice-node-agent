@@ -1202,16 +1202,24 @@ check_target LATTICE_AGENT_ENV "$env_path"
 [ -z "$service_file" ] || check_target "the service file" "$service_file"
 
 # ---- download + verify + install binary ------------------------------------
+settings_sum() {
+  for file in "$env_path" "$service_file"; do [ ! -f "$file" ] || sha256_file "$file"; done
+}
+settings_read="$(settings_sum)"
 tmp_dir="$(mktemp -d)"
 keepalive_dropin=""
 swapping=0
+locked=0
 drop_staged() {
   rm -f "$2.lattice-new"
   [ "$swapping" = 1 ] || rm -f "$2.lattice-swap"
 }
 cleanup_install() {
   rm -rf "$tmp_dir"
+  # Without the lock the files beside the installed ones are another run's.
+  [ "$locked" = 1 ] || return 0
   each_file drop_staged
+  rm -rf "$lock_dir"
 }
 # each_file FUNCTION calls it with the name and place of every file.
 each_file() {
@@ -1557,6 +1565,41 @@ if [ ! -d "$LATTICE_HOME" ]; then
   log "creating $LATTICE_HOME ..."
   mkdir -p "$LATTICE_HOME" || die "cannot create $LATTICE_HOME (insufficient permissions?)"
 fi
+# One installer at a time. The owner of the lock is written with the start of
+# its process, so that a later process with the same number is not taken for it.
+lock_dir="$LATTICE_HOME/.lattice-install.lock"
+process_id() {
+  if [ -r "/proc/$1/stat" ]; then
+    start="$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '$1 != "Z" { print $20 }')"
+    [ -z "$start" ] || echo "$1 $start $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+  else
+    start="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '-')" || start=""
+    if [ -n "$start" ] || kill -0 "$1" 2>/dev/null; then echo "$1 $start"; fi
+  fi
+}
+take_lock() {
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    [ -d "$lock_dir" ] || die "cannot create $lock_dir; the running install is unchanged"
+    owner="$(cat "$lock_dir/owner" 2>/dev/null)" || owner=""
+    if [ -z "$owner" ]; then # made a moment ago, or by a run that ended right there
+      sleep 2
+      owner="$(cat "$lock_dir/owner" 2>/dev/null)" || owner=""
+    fi
+    if [ -n "$owner" ] && [ "$owner" = "$(process_id "${owner%% *}")" ]; then
+      die "another installer is running (process ${owner%% *}); run this one again when it has ended"
+    fi
+    # Of several runs that find the owner gone, one can make this directory.
+    { mkdir "$lock_dir/after-$(printf '%s' "$owner" | tr -dc 'A-Za-z0-9')" 2>/dev/null &&
+      [ "$(cat "$lock_dir/owner" 2>/dev/null)" = "$owner" ]; } || \
+      die "another installer is taking over the lock; run this one again, and remove $lock_dir if none is running"
+    log "taking over the lock of an installer that is gone"
+  fi
+  process_id "$$" >"$lock_dir/owner" || die "cannot write to $lock_dir"
+  locked=1
+}
+take_lock
+[ "$settings_read" = "$(settings_sum)" ] || die "the installed settings changed while this run was downloading; run it again"
+
 # A swap that was cut off left PLACE.lattice-swap. What is installed is complete
 # all the same, because files are only ever renamed over each other.
 cut_off=""

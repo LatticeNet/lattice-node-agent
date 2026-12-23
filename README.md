@@ -409,6 +409,11 @@ modes, until the next such install; the output names them, and `--uninstall`
 removes them. A closed terminal or pipe
 stops neither the change nor the way back.
 
+Only one installer changes an install at a time. A second one ends with a
+message, and so does one that finds the settings changed since it read them. The
+lock, `.lattice-install.lock` in `LATTICE_HOME`, is taken over when its process
+is gone.
+
 During the change each installed file keeps a second name, `*.lattice-swap`,
 and the new one is renamed over it, so a run that is cut off at any point leaves
 complete files and an agent that starts. The next run says so, renames those

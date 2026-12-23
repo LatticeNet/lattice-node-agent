@@ -995,6 +995,11 @@ case "$1" in
       : >"$SVC_STATE.told"
       if [ "$SVC_GONE" = terminal ]; then trap '' HUP; kill -HUP 0; fi
     fi
+    # SVC_PAUSE holds the run here until the file is gone.
+    if [ -n "${SVC_PAUSE:-}" ]; then
+      : >"$SVC_PAUSE.reached"
+      while [ -e "$SVC_PAUSE" ]; do /bin/sleep 0.05; done
+    fi
     rm -f "$SVC_STATE" ;;
   enable|bootstrap|load)
     [ "$bad" != start ] || { echo "the fake service does not start" >&2; exit 1; }
@@ -1529,6 +1534,7 @@ expect_kept_files() {
 expect_no_leftovers() {
   if ls -A "$KEEP_TMP/$1" | grep -q lattice-new; then keep_fail "$1" "a new file was left behind"; fi
   if ls -A "$KEEP_TMP/$1" | grep -q -e lattice-swap -e lattice-put; then keep_fail "$1" "a file of the swap was left behind"; fi
+  [ ! -e "$KEEP_TMP/$1/.lattice-install.lock" ] || keep_fail "$1" "the lock was left behind"
 }
 # mv and ln that kill the installer after change number KILL_AT.
 KILL_BIN="$KEEP_TMP/kill-bin"
@@ -1548,6 +1554,17 @@ cp "$KILL_BIN/mv" "$KILL_BIN/ln"
 printf '#!/usr/bin/env sh\nexit 1\n' >"$NO_LINK_BIN/ln"
 printf '#!/usr/bin/env sh\necho sync >>"$SVC_CALLS"\n' >"$SYNC_BIN/sync"
 chmod +x "$NO_LINK_BIN/ln" "$SYNC_BIN/sync"
+# A download during which another installer changes the level.
+STALE_BIN="$KEEP_TMP/stale-bin"
+mkdir -p "$STALE_BIN"
+cp "$SRC_BIN/curl" "$STALE_BIN/real-curl"
+cat >"$STALE_BIN/curl" <<'SH'
+#!/usr/bin/env sh
+echo "LATTICE_LEVEL='private'" >"$STALE_ENV.other"
+mv -f "$STALE_ENV.other" "$STALE_ENV"
+exec real-curl "$@"
+SH
+chmod +x "$STALE_BIN/curl"
 # run_gone NAME BIN HOW [VAR=value ...]: a run whose output nobody reads from
 # the moment the service stops. Its exit status is in gone_rc.
 NEW_GROUP="$KEEP_TMP/new-group"
@@ -1664,6 +1681,44 @@ for manager in mac systemd; do
   old_install "$name"
   run_keep "$name" "$SYNC_BIN:$keep_path" || keep_fail "$name" "install failed"
   [ "$(grep -n '^sync' "$KEEP_TMP/$name/svc.calls" | cut -d: -f1 | sed -n 1p)" -lt "$(grep -n "^$stop" "$KEEP_TMP/$name/svc.calls" | cut -d: -f1 | sed -n 1p)" ] || keep_fail "$name" "no sync before the service stops"
+
+  # One installer at a time: a second one is refused while the first is between
+  # stop and start, and touches none of its files.
+  name="two-$manager"
+  old_install "$name"
+  pause="$KEEP_TMP/$name.pause"
+  : >"$pause"
+  ( run_keep "$name" "$keep_path" SVC_PAUSE="$pause"; echo "$?" >"$KEEP_TMP/$name.rc" ) &
+  while [ ! -e "$pause.reached" ]; do sleep 0.1; done
+  ls -A "$KEEP_TMP/$name" >"$KEEP_TMP/$name.files"
+  second_rc=0
+  keep_cmd "$name" "$keep_path" >"$KEEP_TMP/$name.second" 2>&1 </dev/null || second_rc=$?
+  ls -A "$KEEP_TMP/$name" | cmp -s - "$KEEP_TMP/$name.files" || keep_fail "$name" "the second run changed the files of the first"
+  rm "$pause"
+  wait
+  [ "$second_rc" != 0 ] || keep_fail "$name" "two installers ran at once"
+  grep -Fq "another installer is running (process " "$KEEP_TMP/$name.second" || keep_fail "$name" "the second run does not say why it ends: $(cat "$KEEP_TMP/$name.second")"
+  [ "$(cat "$KEEP_TMP/$name.rc")" = 0 ] || keep_fail "$name" "the first run failed"
+  cmp -s "$KEEP_TMP/$name/lattice-agent" "$FIX/good" || keep_fail "$name" "the new binary is not in place"
+  expect_no_leftovers "$name"
+  # A run that read the settings before another one changed them does not write
+  # the old ones back.
+  name="stale-$manager"
+  old_install "$name"
+  if run_keep "$name" "$STALE_BIN:$keep_path" STALE_ENV="$KEEP_TMP/$name/lattice-agent.env"; then keep_fail "$name" "settings that changed meanwhile were overwritten"; fi
+  grep -Fq "changed while this run was downloading" "$KEEP_TMP/$name/install.log" || keep_fail "$name" "the refusal does not say why"
+  expect_setting "$name" LATTICE_LEVEL private
+  expect_no_leftovers "$name"
+  # A lock is taken over when its process is gone, also when another process has
+  # the same number now or no owner was written.
+  for owner in "999999 gone" "$$ another-start" ""; do
+    name="lock-$manager"
+    old_install "$name"
+    mkdir "$KEEP_TMP/$name/.lattice-install.lock"
+    [ -z "$owner" ] || echo "$owner" >"$KEEP_TMP/$name/.lattice-install.lock/owner"
+    run_keep "$name" "$keep_path" || keep_fail "$name" "the lock of a process that is gone holds ($owner)"
+    expect_no_leftovers "$name"
+  done
 
   # Files that are missing come back from the copies of an earlier run.
   for file in lattice-agent lattice-agent.env "$unit"; do
