@@ -111,6 +111,9 @@ type agentConfig struct {
 	Server string
 	// FallbackServers is -fallback-servers, comma-separated.
 	FallbackServers string
+	// AcceptPushedFallbacks is LATTICE_ACCEPT_PUSHED_FALLBACKS=1: the node
+	// also uses, and stores, the fallback list its server sends.
+	AcceptPushedFallbacks bool
 	// planes is the control-plane rotation; nil only in tests that build a
 	// bare config.
 	planes *controlPlanes
@@ -278,7 +281,7 @@ func main() {
 	var witnessCheck bool
 	var witnessLeasePubKey string
 	flag.StringVar(&cfg.Server, "server", env("LATTICE_SERVER", "http://127.0.0.1:8088"), "server base URL")
-	flag.StringVar(&cfg.FallbackServers, "fallback-servers", os.Getenv("LATTICE_FALLBACK_SERVERS"), "comma-separated fallback control-plane base URLs, tried in order when -server stops answering (the server can add more; they are kept in the state directory)")
+	flag.StringVar(&cfg.FallbackServers, "fallback-servers", os.Getenv("LATTICE_FALLBACK_SERVERS"), "comma-separated fallback control-plane base URLs, tried in order when -server stops answering (the server can add more only with LATTICE_ACCEPT_PUSHED_FALLBACKS=1)")
 	flag.DurationVar(&cfg.WGReresolveInterval, "wg-reresolve-interval", envDuration("LATTICE_WG_RERESOLVE_INTERVAL", wgrefresh.DefaultInterval), "re-resolve WireGuard wg0 peers whose endpoint is a DNS name this often, when /etc/wireguard/wg0.conf and wg exist (0 disables)")
 	flag.StringVar(&cfg.NodeID, "node-id", os.Getenv("LATTICE_NODE_ID"), "node id")
 	flag.StringVar(&cfg.Token, "token", os.Getenv("LATTICE_NODE_TOKEN"), "node enrollment token")
@@ -416,6 +419,7 @@ func main() {
 		}
 		return
 	}
+	cfg.AcceptPushedFallbacks = os.Getenv(acceptPushedFallbacksEnv) == "1"
 	cfg.Debug = cfg.LocalDebug
 	cfg.DebugMaxLineBytes = defaultDebugMaxLineBytes
 	cfg.DebugMaxBatchLines = defaultDebugMaxBatchLines
@@ -488,11 +492,7 @@ func main() {
 	if enrollCfg.NodeID == "" {
 		enrollCfg.NodeID = cfg.NodeID
 	}
-	persistedFallbacks, err := loadFallbackServers(stateDir)
-	if err != nil {
-		log.Printf("warning: ignoring persisted fallback control-plane URLs: %v", err)
-	}
-	cfg.planes = newControlPlanes(cfg.Server, splitComma(cfg.FallbackServers), persistedFallbacks, stateDir, cfg.AllowInsecureHTTP)
+	cfg.planes = openControlPlanes(cfg, stateDir)
 	if fallbacks := cfg.planes.servers()[1:]; len(fallbacks) > 0 {
 		log.Printf("control plane: primary %s, fallbacks %s", cfg.Server, strings.Join(fallbacks, ", "))
 	}

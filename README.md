@@ -403,6 +403,13 @@ missing checksum manifest aborts the install before the binary is written.
   and reports `refused`. The update still runs through its task, which
   downloads the binary itself. The variable fails closed like
   `LATTICE_NO_BEACON`.
+- `LATTICE_FALLBACK_SERVERS` lists the node's own fallback control planes,
+  tried in order when `LATTICE_SERVER` stops answering.
+  `LATTICE_ACCEPT_PUSHED_FALLBACKS=1` also accepts the list the server sends:
+  the agent stores it in `fallback-servers.json` in its state directory, uses
+  it across restarts, and forgets it when the server sends an empty one.
+  Without the variable the server's list is ignored, and a stored one is
+  renamed to `fallback-servers.json.ignored` at start and never read.
 - `LATTICE_AGENT_RUN_USER` / `LATTICE_AGENT_RUN_GROUP` configure an optional
   non-root systemd service identity during install or reconfigure.
 - `LATTICE_AGENT_ALLOW_TERMINAL=1` enables audited browser terminal sessions.

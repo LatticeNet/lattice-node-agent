@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,12 +21,18 @@ import (
 
 // Control-plane failover. The agent talks to one control plane at a time:
 // its -server, or, when that stops answering, the next of its fallback URLs.
-// Fallbacks come from -fallback-servers and from the server's own agent
-// config, which the agent keeps in its state directory so that a reboot
-// while the primary name does not resolve still reaches a fallback.
+// Fallbacks come from -fallback-servers. A node that sets
+// LATTICE_ACCEPT_PUSHED_FALLBACKS=1 also takes the list in the server's agent
+// config, and keeps it in its state directory so that a reboot while the
+// primary name does not resolve still reaches a fallback.
 
 const (
-	fallbackServersFile    = "fallback-servers.json"
+	fallbackServersFile = "fallback-servers.json"
+	// fallbackServersIgnoredFile is where a stored list goes on a node that
+	// does not accept pushed fallbacks. The agent never reads it.
+	fallbackServersIgnoredFile = fallbackServersFile + ".ignored"
+	acceptPushedFallbacksEnv   = "LATTICE_ACCEPT_PUSHED_FALLBACKS"
+
 	maxFallbackServers     = 8
 	maxFallbackServersFile = 16 << 10
 	// primaryRecheckInterval is how often an agent running on a fallback
@@ -46,12 +53,36 @@ type controlPlanes struct {
 	configured    []string // -fallback-servers
 	pushed        []string // the server's list, persisted in the state dir
 	lastRemote    []string // the raw list last sent, so an unchanged one is not re-validated or re-logged
+	pushedSeen    bool     // lastRemote holds a list the server sent, which may be empty
 	active        string
 	failures      int
 	lastPrimaryAt time.Time
 	stateDir      string
 	allowInsecure bool
 	backoff       jitterBackoff
+	// ignorePushed drops every list the server sends. openControlPlanes sets
+	// it on a node that does not accept them.
+	ignorePushed bool
+}
+
+// openControlPlanes builds the rotation for a starting agent. The stored list
+// of pushed fallbacks is used only where the node accepts them; elsewhere it
+// is moved aside.
+func openControlPlanes(cfg agentConfig, stateDir string) *controlPlanes {
+	var persisted []string
+	if cfg.AcceptPushedFallbacks {
+		var err error
+		if persisted, err = loadFallbackServers(stateDir); err != nil {
+			log.Printf("warning: ignoring persisted fallback control-plane URLs: %v", err)
+		}
+	} else if moved, err := setAsideFallbackServers(stateDir); err != nil {
+		log.Printf("warning: stored fallback control-plane URLs are not used, but could not be moved aside: %v", err)
+	} else if moved {
+		log.Printf("control plane: stored fallback URLs moved to %s and not used; set %s=1 to accept the server's list", fallbackServersIgnoredFile, acceptPushedFallbacksEnv)
+	}
+	planes := newControlPlanes(cfg.Server, splitComma(cfg.FallbackServers), persisted, stateDir, cfg.AllowInsecureHTTP)
+	planes.ignorePushed = !cfg.AcceptPushedFallbacks
+	return planes
 }
 
 func newControlPlanes(primary string, configured, persisted []string, stateDir string, allowInsecure bool) *controlPlanes {
@@ -145,18 +176,24 @@ func controlPlaneAnswered(err error) bool {
 	return ok && code < http.StatusInternalServerError
 }
 
-// applyPushed takes the server's fallback list. An empty list changes
-// nothing: servers that predate the field send none, and forgetting the
-// persisted list on their account would undo the point of keeping it.
-// yagni: the server cannot clear the list remotely; deleting
-// fallback-servers.json does, until a server pushes a new one.
+// applyPushed takes the server's fallback list on a node that accepts it. An
+// empty or absent list clears the stored one.
 func (c *controlPlanes) applyPushed(remote []string) {
-	if len(remote) == 0 {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if slices.Equal(remote, c.lastRemote) {
+	if c.pushedSeen && slices.Equal(remote, c.lastRemote) {
+		return
+	}
+	c.pushedSeen = true
+	if c.ignorePushed {
+		c.lastRemote = slices.Clone(remote)
+		if len(remote) > 0 {
+			log.Printf("control plane: ignoring %d fallback URL(s) sent by the server; set %s=1 to accept them", len(remote), acceptPushedFallbacksEnv)
+		}
+		return
+	}
+	if len(remote) == 0 {
+		c.clearPushedLocked()
 		return
 	}
 	c.lastRemote = slices.Clone(remote)
@@ -171,6 +208,27 @@ func (c *controlPlanes) applyPushed(remote []string) {
 	}
 	if err := saveFallbackServers(c.stateDir, normalized); err != nil {
 		log.Printf("warning: fallback control-plane URLs not persisted: %v", err)
+	}
+}
+
+// clearPushedLocked forgets the pushed list, in memory and on disk. An agent
+// that was using one of its URLs goes back to the primary.
+func (c *controlPlanes) clearPushedLocked() {
+	if len(c.pushed) > 0 {
+		log.Printf("control plane: the server sends no fallback URLs; forgetting %s", strings.Join(c.pushed, ", "))
+	}
+	c.pushed = nil
+	c.lastRemote = nil
+	if !slices.Contains(c.serversLocked(), c.active) {
+		c.active = c.primary
+		c.failures = 0
+	}
+	if c.stateDir == "" {
+		return
+	}
+	if err := os.Remove(filepath.Join(c.stateDir, fallbackServersFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		c.pushedSeen = false // try again on the next config
+		log.Printf("warning: stored fallback control-plane URLs not removed: %v", err)
 	}
 }
 
@@ -257,6 +315,19 @@ func loadFallbackServers(stateDir string) ([]string, error) {
 		return nil, fmt.Errorf("parse %s: %w", fallbackServersFile, err)
 	}
 	return doc.FallbackServers, nil
+}
+
+// setAsideFallbackServers renames the stored list so that no later start reads
+// it, and reports whether there was one.
+func setAsideFallbackServers(stateDir string) (bool, error) {
+	if stateDir == "" {
+		return false, nil
+	}
+	err := os.Rename(filepath.Join(stateDir, fallbackServersFile), filepath.Join(stateDir, fallbackServersIgnoredFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func saveFallbackServers(stateDir string, servers []string) error {
