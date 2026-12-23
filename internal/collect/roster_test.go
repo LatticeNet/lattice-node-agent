@@ -1,7 +1,6 @@
 package collect
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,8 +24,6 @@ type fakeProcess struct {
 	exe    string // empty for a kernel thread
 	cgroup string
 	uid    int
-	comm   string // a name the process gave itself, with an exe link nobody can read
-	start  int    // clock ticks since boot; the pid when zero
 }
 
 // host is a machine made of files and canned command output.
@@ -94,12 +91,7 @@ func (h *host) start(p fakeProcess) {
 	h.write(dir+"/status", fmt.Sprintf("Name:\tx\nUid:\t%d\t%d\t%d\t%d\n", p.uid, p.uid, p.uid, p.uid))
 	h.write(dir+"/cmdline", p.exe+"\x00--token\x00"+secretMarker)
 	h.write(dir+"/environ", "API_KEY="+secretMarker)
-	h.write(dir+"/stat", fmt.Sprintf("%d (a (b) c) S 1 %d %d 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 %d 1000000 100\n", p.pid, p.pid, p.pid, cmp.Or(p.start, p.pid)))
-	switch {
-	case p.comm != "":
-		h.write(dir+"/exe", "") // reading it as a link fails, as it does for another user's process
-		h.write(dir+"/comm", p.comm+"\n")
-	case p.exe != "":
+	if p.exe != "" {
 		if err := os.Symlink(p.exe, filepath.Join(h.proc, dir, "exe")); err != nil {
 			h.t.Fatal(err)
 		}

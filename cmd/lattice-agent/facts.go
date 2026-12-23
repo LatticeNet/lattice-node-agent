@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"io"
 	"log"
 	"strings"
 	"time"
@@ -25,10 +24,9 @@ func reportFactsDefault(goos string) bool {
 }
 
 // buildFactScheduler sets up the collectors. lifetime ends the certificate
-// collector's handshakes when the agent stops. explain is for -print-facts,
-// which has one batch to show: the certificate collector then waits for its
-// handshakes, and writes there which services it could not account for.
-func buildFactScheduler(lifetime context.Context, nodeID, disableCollectors, certTargets string, explain io.Writer) *collect.Scheduler {
+// collector's handshakes when the agent stops; waitForHandshakes is for
+// -print-facts, which has one batch to show.
+func buildFactScheduler(lifetime context.Context, nodeID, disableCollectors, certTargets string, waitForHandshakes bool) *collect.Scheduler {
 	var disabled []string
 	for _, part := range strings.Split(disableCollectors, ",") {
 		switch s := strings.TrimSpace(part); s {
@@ -43,15 +41,14 @@ func buildFactScheduler(lifetime context.Context, nodeID, disableCollectors, cer
 		}
 	}
 	roster := &collect.Roster{}
-	units := &collect.UnitsCollector{Roster: roster}
 	collectors := []collect.Collector{
 		collect.KernelNetCollector{},
 		collect.SockMemCollector{},
-		units,
+		&collect.UnitsCollector{Roster: roster},
 		collect.ContainersCollector{Roster: roster},
 		&collect.CertCollector{
-			Roster: roster, Units: units, Targets: collect.ParseCertTargets(certTargets),
-			Lifetime: lifetime, Wait: explain != nil, Explain: explain,
+			Roster: roster, Targets: collect.ParseCertTargets(certTargets),
+			Lifetime: lifetime, Wait: waitForHandshakes,
 		},
 	}
 	return collect.NewScheduler(collect.SchedulerOptions{

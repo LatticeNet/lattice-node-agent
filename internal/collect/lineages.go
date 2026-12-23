@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -17,8 +19,8 @@ import (
 	"time"
 )
 
-// Where each manager keeps what it issued. Only the public file of a lineage
-// is read; the key next to it is never opened.
+// Where each manager keeps what it issued. Of a store only the one public
+// file each lineage has is opened, under the exact name its manager gives it.
 const (
 	certbotLiveDir    = "/etc/letsencrypt/live"
 	certbotRenewalDir = "/etc/letsencrypt/renewal"
@@ -27,26 +29,21 @@ const (
 
 	// maxCertFileBytes holds a leaf with a long chain behind it several times.
 	maxCertFileBytes = 64 << 10
-	maxSettingBytes  = 64 << 10
-	// maxLineages is below the server's 512 entities per batch. The server
+	maxCrontabBytes  = 64 << 10
+	// maxLineages is how many certificates one node reports. The server
 	// reads a list of this length as cut.
-	maxLineages = 500
-	// maxCertNameBytes bounds dns_names of one certificate.
+	maxLineages = 100
+	// maxCertNameBytes bounds dns_names of one certificate as JSON writes it.
 	maxCertNameBytes = 2 << 10
-	// maxLineageNames is how many names of one lineage a listener is asked
-	// for. A lineage with more cannot be shown to be unused.
-	maxLineageNames = 8
 )
 
 var (
 	rootCrontabs   = []string{"/var/spool/cron/crontabs/root", "/var/spool/cron/root"}
 	systemCrontabs = []string{"/etc/crontab"}
 	// certbotTimers are the names of the package, the snap and the pip guide.
-	certbotTimers = []string{"certbot.timer", "snap.certbot.renew.timer", "certbot-renew.timer"}
-	// authenticatorRe is what a plugin name looks like. Anything else in that
-	// place stays on the node.
-	authenticatorRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	sniNameRe       = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
+	certbotTimers  = []string{"certbot.timer", "snap.certbot.renew.timer", "certbot-renew.timer"}
+	certbotIssueRe = regexp.MustCompile(`^cert[0-9]+\.pem$`)
+	sniNameRe      = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
 )
 
 // certLeaf is what a certificate says about itself, from a public file or
@@ -60,18 +57,22 @@ type certLeaf struct {
 	SHA256    string    `json:"sha256"`
 	Truncated bool      `json:"truncated,omitempty"` // dns_names is cut
 
-	names []string // every name, sorted, for comparing two certificates
+	names  []string // every name, sorted, for comparing two certificates
+	issuer string   // who signed it, for telling an earlier issue from a stranger
 }
 
 func newCertLeaf(c *x509.Certificate) *certLeaf {
 	sum := sha256.Sum256(c.Raw)
 	l := &certLeaf{
-		SubjectCN: truncateString(strings.ToValidUTF8(c.Subject.CommonName, "_"), 256),
-		IssuerCN:  truncateString(strings.ToValidUTF8(c.Issuer.CommonName, "_"), 256),
+		SubjectCN: fitJSON(strings.ToValidUTF8(c.Subject.CommonName, "_"), 256),
+		IssuerCN:  fitJSON(strings.ToValidUTF8(c.Issuer.CommonName, "_"), 256),
 		DNSNames:  []string{},
 		NotBefore: c.NotBefore.UTC(),
 		NotAfter:  c.NotAfter.UTC(),
 		SHA256:    hex.EncodeToString(sum[:]),
+		// A CA signs with several intermediates in turn, so the organisation
+		// is the issuer where there is one.
+		issuer: cmp.Or(strings.Join(c.Issuer.Organization, "\n"), c.Issuer.String()),
 	}
 	for _, n := range c.DNSNames {
 		l.names = append(l.names, strings.ToLower(strings.ToValidUTF8(n, "_")))
@@ -83,7 +84,8 @@ func newCertLeaf(c *x509.Certificate) *certLeaf {
 	l.names = slices.Compact(l.names)
 	size := 0
 	for _, n := range l.names {
-		if size += len(n) + 3; size > maxCertNameBytes {
+		raw, _ := json.Marshal(n)
+		if size += len(raw) + 1; size > maxCertNameBytes {
 			l.Truncated = true
 			break
 		}
@@ -92,16 +94,29 @@ func newCertLeaf(c *x509.Certificate) *certLeaf {
 	return l
 }
 
-// version says whether other is this certificate (current) or may be another
-// issue of it. A certificate is often copied out of its manager's directory
-// and served from the copy, and a renewal may add or drop names, so one name
-// in common is enough to suspect a copy. A wrong link costs a look; a missing
-// one would let the certificate read as unused.
-func (l *certLeaf) version(other *certLeaf, known map[string]bool) (is, current bool) {
+// fitJSON cuts s so that it takes at most limit bytes in JSON, where some
+// characters are written six times as long.
+func fitJSON(s string, limit int) string {
+	s = truncateString(s, limit)
+	for {
+		raw, err := json.Marshal(s)
+		if err != nil || len(raw) <= limit+2 {
+			return s
+		}
+		s = truncateString(s, len(s)-(len(raw)-limit)/6-1)
+	}
+}
+
+// version says whether other, a certificate some service presents, is this
+// lineage's file (current) or an earlier issue of it: from the same issuer,
+// for one of its names, and older than the file. Anything else that carries
+// the name, a self-signed certificate or one of another CA, is not this
+// lineage's, and neither is the file of another lineage.
+func (l *certLeaf) version(other *certLeaf, files map[string]bool) (is, current bool) {
 	switch {
 	case other.SHA256 == l.SHA256:
 		return true, true
-	case known[other.SHA256]: // the file of another lineage that holds the name too
+	case files[other.SHA256] || other.issuer != l.issuer || !other.NotBefore.Before(l.NotBefore):
 		return false, false
 	}
 	return slices.ContainsFunc(l.names, func(n string) bool {
@@ -110,51 +125,43 @@ func (l *certLeaf) version(other *certLeaf, known map[string]bool) (is, current 
 	}), false
 }
 
-// askNames lists the names to ask a listener for, and says why the answers
-// cannot show the certificate to be unused, if they cannot: a name under a
-// wildcard stands in for all of them, and a server may hold the wildcard for
-// another one.
-func (l *certLeaf) askNames() (names []string, doubt string) {
+// askNames lists the names a listener can be asked for. A name under a
+// wildcard stands in for it.
+func (l *certLeaf) askNames() []string {
+	var names []string
 	for _, n := range l.names {
 		if base, wild := strings.CutPrefix(n, "*."); wild {
-			n, doubt = "lattice-probe."+base, cmp.Or(doubt, "wildcard")
+			n = "lattice-probe." + base
 		}
-		if !sniNameRe.MatchString(n) {
-			doubt = cmp.Or(doubt, "no_name")
-			continue
+		if sniNameRe.MatchString(n) {
+			names = append(names, n)
 		}
-		names = append(names, n)
 	}
-	switch {
-	case len(names) == 0:
-		doubt = "no_name"
-	case len(names) > maxLineageNames:
-		names, doubt = names[:maxLineageNames], cmp.Or(doubt, "limit")
-	}
-	return names, doubt
+	return names
 }
 
 // lineage is one certificate a manager keeps renewing under one name.
 type lineage struct {
 	manager string // certbot, acme.sh, caddy or target
 	name    string
-	leaf    *certLeaf // nil when the public file is not a certificate
+	dirs    []string  // where the manager keeps it; a configuration that names a file there uses it
+	leaf    *certLeaf // nil when the public file could not be read as a certificate
 	renewal certRenewal
+	// orphan is a certbot lineage without its renewal file: certbot does not
+	// renew it, whatever its timer does.
+	orphan bool
 }
 
 type certRenewal struct {
-	Manager       string `json:"manager"`
-	Authenticator string `json:"authenticator,omitempty"`
-	Scheduled     *bool  `json:"scheduled,omitempty"` // absent when it cannot be told
+	Manager   string `json:"manager"`
+	Scheduled *bool  `json:"scheduled,omitempty"` // absent when it cannot be told
 }
 
 func (l lineage) id(nodeID string) string {
 	return entityID("cert:"+nodeID+"/lineage/"+l.manager, l.name)
 }
 
-// leaf reads the certificate a PEM file starts with, which is the leaf in
-// every layout the managers and servers use. A file that starts with anything
-// else, a key before the certificate for example, is not read further.
+// leaf reads the certificate a PEM file starts with.
 func (f *hostFiles) leaf(path string) (*certLeaf, error) {
 	raw, err := f.read(path, maxCertFileBytes)
 	if err != nil {
@@ -171,40 +178,17 @@ func (f *hostFiles) leaf(path string) (*certLeaf, error) {
 	return newCertLeaf(cert), nil
 }
 
-// setting returns the first value of key in a "key = value" file, without its
-// quotes. The files it reads hold account ids and paths, so only the one value
-// asked for leaves this function.
-func (f *hostFiles) setting(path, key string) (string, error) {
-	file, err := f.open(path, maxSettingBytes)
-	if absent(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = file.Close() }()
-	lines := bufio.NewScanner(file)
-	for lines.Scan() {
-		k, v, ok := strings.Cut(lines.Text(), "=")
-		if ok && strings.TrimSpace(k) == key {
-			return strings.Trim(strings.TrimSpace(v), `'"`), nil
-		}
-	}
-	return "", lines.Err()
-}
-
 // subdirs lists the directories of a store. A store that is not there holds
-// nothing; one that cannot be read is a failure, because the node may keep
+// nothing; one that cannot be listed is a failure, because the node may keep
 // certificates in it.
 func (f *hostFiles) subdirs(path string) ([]string, error) {
 	entries, err := f.names(path)
 	if err != nil {
-		return nil, fmt.Errorf("read certificate store %s: %w", path, err)
+		return nil, fmt.Errorf("list certificate store %s: %w", path, err)
 	}
 	var out []string
 	for _, e := range entries {
-		// certbot's live entries may be links to directories.
-		if e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
+		if e.IsDir() {
 			out = append(out, e.Name())
 		}
 	}
@@ -212,38 +196,27 @@ func (f *hostFiles) subdirs(path string) ([]string, error) {
 }
 
 // readLineages lists what certbot, acme.sh and caddy keep on this host. A
-// file that is missing or is no certificate is a fact about the host; any
-// other failure is one of the scan, because a lineage left out here would
-// read as a host that does not have it.
+// public file that cannot be read costs its lineage the certificate and the
+// others nothing.
 func readLineages(f *hostFiles) ([]lineage, error) {
 	var out []lineage
-	// add reads one lineage. optional is for stores that keep other
-	// directories next to their lineages.
-	add := func(manager, name, certPath, settings, key string, optional bool) error {
-		l := lineage{manager: manager, name: strings.ToValidUTF8(name, "_"), renewal: certRenewal{Manager: manager}}
-		leaf, err := f.leaf(certPath)
+	// add reads the public file of one lineage. It has to be where want
+	// says once its links are followed: for certbot that is one of the
+	// issues in the archive, for the others the file itself. A store keeps
+	// other directories too; optional leaves one without the file out.
+	add := func(l lineage, public, want string, issue *regexp.Regexp, optional bool) {
+		resolved, err := f.resolve(public)
 		switch {
-		case err == nil:
-			l.leaf = leaf
-		case !absent(err):
-			return fmt.Errorf("read lineage %s of %s: %w", name, manager, err)
-		case optional && errors.Is(err, fs.ErrNotExist):
-			return nil
+		case errors.Is(err, fs.ErrNotExist) && optional:
+			return
+		case err != nil:
+		case filepath.Dir(resolved) != want || (issue != nil && !issue.MatchString(filepath.Base(resolved))) || (issue == nil && resolved != public):
+		default:
+			l.leaf, _ = f.leaf(resolved)
 		}
-		if settings != "" {
-			value, err := f.setting(settings, key)
-			if err != nil {
-				return fmt.Errorf("read lineage %s of %s: %w", name, manager, err)
-			}
-			if manager == "acme.sh" {
-				value = acmeAuthenticator(value)
-			}
-			if authenticatorRe.MatchString(value) {
-				l.renewal.Authenticator = value
-			}
-		}
+		l.name = strings.ToValidUTF8(l.name, "_")
+		l.renewal.Manager = l.manager
 		out = append(out, l)
-		return nil
 	}
 
 	names, err := f.subdirs(certbotLiveDir)
@@ -251,23 +224,18 @@ func readLineages(f *hostFiles) ([]lineage, error) {
 		return nil, err
 	}
 	for _, name := range names {
-		if err := add("certbot", name, filepath.Join(certbotLiveDir, name, "cert.pem"),
-			filepath.Join(certbotRenewalDir, name+".conf"), "authenticator", false); err != nil {
-			return nil, err
-		}
+		archive := filepath.Join(filepath.Dir(certbotLiveDir), "archive", name)
+		_, err := os.Lstat(filepath.Join(f.root, certbotRenewalDir, name+".conf"))
+		add(lineage{manager: "certbot", name: name, dirs: []string{filepath.Join(certbotLiveDir, name), archive}, orphan: errors.Is(err, fs.ErrNotExist)},
+			filepath.Join(certbotLiveDir, name, "cert.pem"), archive, certbotIssueRe, false)
 	}
 
 	if names, err = f.subdirs(acmeHomeDir); err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		// acme.sh keeps its CA accounts, hooks and unfinished orders next to
-		// the lineages.
-		domain := strings.TrimSuffix(name, "_ecc")
-		if err := add("acme.sh", name, filepath.Join(acmeHomeDir, name, domain+".cer"),
-			filepath.Join(acmeHomeDir, name, domain+".conf"), "Le_Webroot", true); err != nil {
-			return nil, err
-		}
+		dir := filepath.Join(acmeHomeDir, name)
+		add(lineage{manager: "acme.sh", name: name, dirs: []string{dir}}, filepath.Join(dir, strings.TrimSuffix(name, "_ecc")+".cer"), dir, nil, true)
 	}
 
 	issuers, err := f.subdirs(caddyStoreDir)
@@ -280,10 +248,8 @@ func readLineages(f *hostFiles) ([]lineage, error) {
 			return nil, err
 		}
 		for _, name := range names {
-			before := len(out)
-			if err := add("caddy", name, filepath.Join(caddyStoreDir, issuer, name, name+".crt"), "", "", true); err != nil {
-				return nil, err
-			}
+			dir, before := filepath.Join(caddyStoreDir, issuer, name), len(out)
+			add(lineage{manager: "caddy", name: name, dirs: []string{dir}}, filepath.Join(dir, name+".crt"), dir, nil, true)
 			if len(out) == before {
 				continue
 			}
@@ -299,20 +265,7 @@ func readLineages(f *hostFiles) ([]lineage, error) {
 			}
 		}
 	}
-	return out, nil
-}
-
-// acmeAuthenticator reads acme.sh's Le_Webroot: a DNS hook, a mode, or the
-// directory of a webroot, which stays on the node.
-func acmeAuthenticator(webroot string) string {
-	first, _, _ := strings.Cut(webroot, ",")
-	switch {
-	case first == "no":
-		return "standalone"
-	case strings.HasPrefix(first, "/"):
-		return "webroot"
-	}
-	return first
+	return out, f.ctx.Err()
 }
 
 // crontabMentions reports whether a line of one of the crontabs runs what the
@@ -320,7 +273,7 @@ func acmeAuthenticator(webroot string) string {
 func (f *hostFiles) crontabMentions(paths []string, needles ...string) *bool {
 	found, unknown := false, false
 	for _, path := range paths {
-		file, err := f.open(path, maxSettingBytes)
+		file, err := f.open(path, maxCrontabBytes)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}

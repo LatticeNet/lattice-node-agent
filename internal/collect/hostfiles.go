@@ -23,18 +23,13 @@ const (
 	maxGlobMatches = 256
 )
 
-var (
-	// errUnfit is a file this package does not read: it may be a key, it is
-	// no regular file, or it is larger than what was asked for.
-	errUnfit = errors.New("not a file to read")
-	// errScanBudget ends the reading of a scan that has read maxScanBytes.
-	errScanBudget = errors.New("the scan has read as much as it may")
-)
+// errUnfit is a file this package does not read: it may be a key, it is no
+// regular file, or it is larger than what was asked for.
+var errUnfit = errors.New("not a file to read")
 
 // hostFiles is the only way this package opens a file below the directories
 // of certificate managers and servers. Those directories hold private keys
-// next to what is read here, under names and behind links nobody chose with
-// this collector in mind, so every open goes through the same checks.
+// next to what is read here, so every open goes through the same checks.
 type hostFiles struct {
 	root   string            // put in front of every path; tests only
 	ctx    context.Context   // the cycle, checked before each file
@@ -43,6 +38,9 @@ type hostFiles struct {
 }
 
 func newHostFiles(ctx context.Context, root string, opened func(string)) *hostFiles {
+	if resolved, err := filepath.EvalSymlinks(root); root != "" && err == nil {
+		root = resolved
+	}
 	return &hostFiles{root: root, ctx: ctx, left: maxScanBytes, opened: opened}
 }
 
@@ -53,53 +51,48 @@ func keyName(base string) bool {
 		(strings.Contains(base, "key") && strings.HasSuffix(base, ".pem"))
 }
 
+// resolve says where the links of a path lead.
+func (f *hostFiles) resolve(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(filepath.Join(f.root, path))
+	return strings.TrimPrefix(resolved, f.root), err
+}
+
 // open returns a regular file of at most limit bytes. Links are followed
-// first, and the name they lead to decides whether the file may be a key. The
-// open does not block on a pipe that somebody put in the file's place.
+// first, and the name they lead to decides whether the file may be a key.
+// Whatever is no regular file is not opened at all: opening a pipe waits for
+// a writer, and opening a device does what the device does.
 func (f *hostFiles) open(path string, limit int64) (io.ReadCloser, error) {
 	if err := f.ctx.Err(); err != nil {
 		return nil, err
-	}
-	if f.left <= 0 {
-		return nil, errScanBudget
 	}
 	resolved, err := filepath.EvalSymlinks(filepath.Join(f.root, path))
 	if err != nil {
 		return nil, err
 	}
+	fits := func(info fs.FileInfo, err error) error {
+		if err == nil && (!info.Mode().IsRegular() || info.Size() > limit || info.Size() > f.left) {
+			err = fmt.Errorf("open %s: %w", path, errUnfit)
+		}
+		return err
+	}
 	if keyName(filepath.Base(resolved)) {
 		return nil, fmt.Errorf("open %s: %w", path, errUnfit)
 	}
-	file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) // #nosec G304 -- public files of certificate managers and files a local server names, after the checks above
+	if err := fits(os.Lstat(resolved)); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) // #nosec G304 -- public files of certificate managers and configuration files at fixed places, after the checks above
 	if err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
-	if err == nil && (!info.Mode().IsRegular() || info.Size() > limit) {
-		err = fmt.Errorf("open %s: %w", path, errUnfit)
-	}
-	if err != nil {
+	if err := fits(file.Stat()); err != nil { // what is there now, not what was there a moment ago
 		_ = file.Close()
 		return nil, err
 	}
 	if f.opened != nil {
 		f.opened(resolved)
 	}
-	return &countedFile{File: file, files: f}, nil
-}
-
-// countedFile counts what is read against the scan's allowance.
-type countedFile struct {
-	*os.File
-	files *hostFiles
-}
-
-func (s *countedFile) Read(p []byte) (int, error) {
-	n, err := s.File.Read(p)
-	if s.files.left -= int64(n); s.files.left < 0 && err == nil {
-		err = errScanBudget
-	}
-	return n, err
+	return file, nil
 }
 
 // read returns a whole file of at most limit bytes.
@@ -110,6 +103,7 @@ func (f *hostFiles) read(path string, limit int64) ([]byte, error) {
 	}
 	defer func() { _ = file.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(file, limit))
+	f.left -= int64(len(raw))
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -117,12 +111,13 @@ func (f *hostFiles) read(path string, limit int64) ([]byte, error) {
 }
 
 // names lists a directory, at most maxDirEntries of it, in a fixed order. A
-// directory that is not there has no names.
+// directory that is not there has no names. Anything else in its place is a
+// failure, and is not opened: a pipe would wait for a writer.
 func (f *hostFiles) names(dir string) ([]fs.DirEntry, error) {
 	if err := f.ctx.Err(); err != nil {
 		return nil, err
 	}
-	d, err := os.Open(filepath.Join(f.root, dir)) // #nosec G304 -- lists a directory; files in it are opened by open
+	d, err := os.OpenFile(filepath.Join(f.root, dir), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0) // #nosec G304 -- lists a directory; files in it are opened by open
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -139,8 +134,7 @@ func (f *hostFiles) names(dir string) ([]fs.DirEntry, error) {
 }
 
 // glob lists the files a pattern names. Only the last element may hold a
-// wildcard, which is all the layouts read here need, and it keeps the listing
-// to one directory.
+// wildcard, which keeps the listing to one directory.
 func (f *hostFiles) glob(pattern string) ([]string, error) {
 	dir, base := filepath.Split(pattern)
 	switch {
@@ -160,10 +154,4 @@ func (f *hostFiles) glob(pattern string) ([]string, error) {
 		}
 	}
 	return out, nil
-}
-
-// absent reports that a file is not there or is not one to read, which is a
-// fact about the host. Any other error means the host could not be looked at.
-func absent(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errUnfit)
 }

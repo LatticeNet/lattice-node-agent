@@ -24,8 +24,8 @@ func TestANameThatCanBeAKeyIsNotOpened(t *testing.T) {
 	}
 }
 
-// The opener is what stands between the collectors and the keys that live
-// next to the files they read.
+// The opener is what stands between the collectors and what lives next to the
+// files they read.
 func TestTheOpenerReadsRegularPublicFilesOnly(t *testing.T) {
 	root := t.TempDir()
 	write := func(name, content string) {
@@ -52,6 +52,20 @@ func TestTheOpenerReadsRegularPublicFilesOnly(t *testing.T) {
 
 	var opened []string
 	files := newHostFiles(context.Background(), root, func(path string) { opened = append(opened, filepath.Base(path)) })
+	// within runs what must not wait: a pipe blocks whoever opens it the
+	// usual way.
+	within := func(name string, do func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- do() }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: the open waits for somebody to write", name)
+			return nil
+		}
+	}
 	for name, want := range map[string]error{
 		"/etc/x/site.conf": nil, "/etc/x/link.conf": nil,
 		"/etc/x/site.key": errUnfit, "/etc/x/innocent.pem": errUnfit, "/etc/x/large.conf": errUnfit, "/etc/x/dir.conf": errUnfit, "/etc/x/pipe.conf": errUnfit,
@@ -60,38 +74,39 @@ func TestTheOpenerReadsRegularPublicFilesOnly(t *testing.T) {
 		if name == "/etc/x/pipe.conf" && !pipe {
 			continue
 		}
-		done := make(chan error, 1)
-		go func() {
-			_, err := files.read(name, 1024)
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if !errors.Is(err, want) || (want == nil && err != nil) {
-				t.Errorf("%s: %v, want %v", name, err, want)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("%s: the open waits for somebody to write", name)
+		err := within(name, func() error { _, err := files.read(name, 1024); return err })
+		if !errors.Is(err, want) || (want == nil && err != nil) {
+			t.Errorf("%s: %v, want %v", name, err, want)
 		}
 	}
-	if _, err := files.read("/etc/x/loop.conf", 1024); err == nil || absent(err) {
-		t.Errorf("a link to itself: %v, want a failure of the scan", err)
+	if _, err := files.read("/etc/x/loop.conf", 1024); err == nil {
+		t.Error("a link to itself was read")
 	}
-	if fmt.Sprint(opened) != "[site.conf site.conf]" && fmt.Sprint(opened) != "[site.conf]" {
+	if fmt.Sprint(opened) != "[site.conf site.conf]" {
 		t.Errorf("opened %v", opened)
+	}
+
+	// A directory is listed only when it is one.
+	if pipe {
+		if err := within("a pipe for a directory", func() error { _, err := files.names("/etc/x/pipe.conf"); return err }); err == nil {
+			t.Error("a pipe was listed as a directory")
+		}
+	}
+	if _, err := files.names("/etc/x/site.conf"); err == nil {
+		t.Error("a file was listed as a directory")
+	}
+	if got, err := files.names("/etc/nowhere"); err != nil || len(got) != 0 {
+		t.Errorf("a directory that is not there: %v, %v", got, err)
 	}
 
 	// A scan reads so much and no more, and nothing once its cycle is over.
 	files.left = 20
+	before := len(opened)
 	if _, err := files.read("/etc/x/site.conf", 1024); err != nil {
 		t.Errorf("within the allowance: %v", err)
 	}
-	if _, err := files.read("/etc/x/site.conf", 1024); !errors.Is(err, errScanBudget) && err != nil {
-		t.Errorf("at the allowance: %v", err)
-	}
-	before := len(opened)
-	if _, err := files.read("/etc/x/site.conf", 1024); !errors.Is(err, errScanBudget) || len(opened) != before {
-		t.Errorf("past the allowance: %v, and %d more files opened", err, len(opened)-before)
+	if _, err := files.read("/etc/x/site.conf", 1024); !errors.Is(err, errUnfit) || len(opened) != before+1 {
+		t.Errorf("past the allowance: %v, %d files opened", err, len(opened)-before)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -111,9 +126,6 @@ func TestTheOpenerReadsRegularPublicFilesOnly(t *testing.T) {
 	if got, _ := files.glob("/etc/*/deep.conf"); len(got) != 0 {
 		t.Errorf("a wildcard in a directory: %v", got)
 	}
-	if got, err := files.glob("/etc/nowhere/*.conf"); err != nil || len(got) != 0 {
-		t.Errorf("a directory that is not there: %v, %v", got, err)
-	}
 }
 
 // What the forwarders' patterns find goes through the same opener.
@@ -130,88 +142,4 @@ func TestFrontsDoNotReadWhateverAPatternFinds(t *testing.T) {
 	if got := (FrontConfigs{}).read(files, nginxConfigGlobs); len(got) != 1 || fmt.Sprint(opened) != "[site]" {
 		t.Errorf("read %d files, opened %v", len(got), opened)
 	}
-}
-
-func TestAScanStopsAtWhatItCannotLookAt(t *testing.T) {
-	lineage := func(t *testing.T) *certHost {
-		h := newCertHost(t)
-		h.certbot("site.example.net", issue(t, issuedAt, "site.example.net"), "nginx")
-		h.acme("dns.example.org_ecc", issue(t, issuedAt, "dns.example.org"), "dns_cf")
-		h.serveTLS(h.unit("nginx.service", "/usr/sbin/nginx"), issue(t, issuedAt, "other.example.net"))
-		h.file("/etc/nginx/nginx.conf", "http { include conf.d/*.conf; }\n")
-		return h
-	}
-	locked := func(t *testing.T, h *certHost, path string) {
-		t.Helper()
-		if os.Getuid() == 0 {
-			t.Skip("root reads everything")
-		}
-		full := filepath.Join(h.root, path)
-		if err := os.Chmod(full, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(full, 0o755) })
-		if batch, err := h.collect(scanTime); err == nil {
-			t.Errorf("the scan reported %d lineages as if it had seen everything", len(batch.Entities))
-		}
-	}
-	t.Run("a store", func(t *testing.T) { h := lineage(t); locked(t, h, certbotLiveDir) })
-	t.Run("the directory of one lineage", func(t *testing.T) { h := lineage(t); locked(t, h, acmeHomeDir+"/dns.example.org_ecc") })
-	t.Run("the settings of one lineage", func(t *testing.T) {
-		h := lineage(t)
-		locked(t, h, certbotRenewalDir+"/site.example.net.conf")
-	})
-	t.Run("a configuration file", func(t *testing.T) { h := lineage(t); locked(t, h, "/etc/nginx/nginx.conf") })
-	t.Run("a configuration directory", func(t *testing.T) {
-		h := lineage(t)
-		h.file("/etc/nginx/conf.d/a.conf", "")
-		locked(t, h, "/etc/nginx/conf.d")
-	})
-
-	t.Run("a pipe where a configuration is expected", func(t *testing.T) {
-		h := lineage(t)
-		h.file("/etc/nginx/conf.d/a.conf", "")
-		if err := syscall.Mkfifo(filepath.Join(h.root, "/etc/nginx/conf.d/pipe.conf"), 0o644); err != nil {
-			t.Skip(err)
-		}
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.collect(scanTime)
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("a pipe is not a file to read, and no failure either: %v", err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("the scan waits for somebody to write into a pipe")
-		}
-	})
-	t.Run("more configuration than a scan may read", func(t *testing.T) {
-		h := lineage(t)
-		for i := range 60 {
-			h.file(fmt.Sprintf("/etc/nginx/conf.d/%03d.conf", i), strings.Repeat("# filler\n", 1<<20/9))
-		}
-		if _, err := h.collect(scanTime); err != nil {
-			t.Fatal(err)
-		}
-		read := 0
-		for _, path := range h.opened {
-			if strings.HasSuffix(filepath.Dir(path), "conf.d") {
-				read++
-			}
-		}
-		if read > maxScanBytes>>20+1 {
-			t.Errorf("%d MiB of configuration read in one scan", read)
-		}
-	})
-	t.Run("the cycle is over", func(t *testing.T) {
-		h := lineage(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if _, err := h.certs.Collect(ctx, "node-1", scanTime, NewCommandCache(h.command)); !errors.Is(err, context.Canceled) || len(h.opened) != 0 {
-			t.Errorf("err %v, %d files opened after the deadline", err, len(h.opened))
-		}
-	})
 }
