@@ -17,6 +17,14 @@ trap cleanup EXIT
 
 mkdir -p "$FAKEBIN" "$HOME_DIR"
 
+# The installer makes root the owner of its home, which a test run without
+# root cannot do: every fake PATH records the call instead.
+cat >"$FAKEBIN/chown" <<'SH'
+#!/usr/bin/env sh
+printf 'chown %s\n' "$*" >>"${CHOWN_CALLS:-/dev/null}"
+SH
+chmod +x "$FAKEBIN/chown"
+
 cat >"$FAKEBIN/id" <<'SH'
 #!/usr/bin/env sh
 if [ "${1:-}" = "-u" ]; then
@@ -295,6 +303,7 @@ DARWIN_HOME="$DARWIN_TMP/home"
 DARWIN_LOG="$DARWIN_TMP/install.log"
 DARWIN_PLIST="$DARWIN_HOME/lattice-agent.plist"
 mkdir -p "$DARWIN_BIN" "$DARWIN_HOME"
+cp "$FAKEBIN/chown" "$DARWIN_BIN/"
 
 cat >"$DARWIN_BIN/id" <<'SH'
 #!/usr/bin/env sh
@@ -461,7 +470,7 @@ OTHER_SHA="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 printf 'fake lattice agent\n' >"$FIX/good"
 printf 'evil lattice agent, longer than the real one\n' >"$FIX/evil"
 printf '%s  lattice-agent-darwin-arm64\n%s  lattice-agent-linux-amd64\n' "$GOOD_SHA" "$OTHER_SHA" >"$FIX/SHA256SUMS"
-cp "$DARWIN_BIN/id" "$DARWIN_BIN/install" "$DARWIN_BIN/launchctl" "$SRC_BIN/"
+cp "$DARWIN_BIN/id" "$DARWIN_BIN/install" "$DARWIN_BIN/launchctl" "$DARWIN_BIN/chown" "$SRC_BIN/"
 cat >"$SRC_BIN/uname" <<'SH'
 #!/usr/bin/env sh
 case "${1:-}" in
@@ -741,7 +750,7 @@ expect_ok sums-upper
 # environment as sudo's env_reset does, keeping only what this harness needs.
 SUDO_BIN="$SRC_TMP/sudo-bin"
 mkdir -p "$SUDO_BIN"
-cp "$SRC_BIN/install" "$SRC_BIN/launchctl" "$SRC_BIN/uname" "$SRC_BIN/curl" "$SUDO_BIN/"
+cp "$SRC_BIN/install" "$SRC_BIN/launchctl" "$SRC_BIN/uname" "$SRC_BIN/curl" "$SRC_BIN/chown" "$SUDO_BIN/"
 cat >"$SUDO_BIN/id" <<'SH'
 #!/usr/bin/env sh
 if [ "${1:-}" = "-u" ]; then
@@ -881,9 +890,9 @@ expect_refused version-space "LATTICE_AGENT_VERSION must be latest or a release 
 # the release fetch does not, both are HTTPS-only and continue the partial.
 WGET_BIN="$SRC_TMP/wget-bin"
 mkdir -p "$WGET_BIN"
-cp "$SRC_BIN/id" "$SRC_BIN/install" "$SRC_BIN/launchctl" "$SRC_BIN/uname" "$WGET_BIN/"
+cp "$SRC_BIN/id" "$SRC_BIN/install" "$SRC_BIN/launchctl" "$SRC_BIN/uname" "$SRC_BIN/chown" "$WGET_BIN/"
 cp "$SRC_BIN/curl" "$WGET_BIN/wget"
-for tool in sh awk sed grep mktemp rm mkdir chmod cat cp wc tr tail head sha256sum shasum sha256; do
+for tool in sh awk sed grep sort mktemp rm mkdir chmod cat cp wc tr tail head sha256sum shasum sha256; do
   tool_path="$(command -v "$tool" 2>/dev/null || true)"
   case "$tool_path" in
     /*) ln -s "$tool_path" "$WGET_BIN/$tool" ;;
@@ -943,5 +952,161 @@ if ( ulimit -f 8192 && run_src nocap-down LATTICE_AGENT_SHA256="$TABLE" \
 fi
 expect_no_fetch_of nocap-down mirror-good
 expect_log nocap-down "round 1, https://mirror-good.example.com/$MIRROR_PATH: skipped (this shell cannot cap the download's size)"
+
+# ---- settings of the existing install ---------------------------------------
+# A later run keeps every LATTICE_* setting it finds, those it does not know
+# included, and makes root the owner of the home.
+KEEP_TMP="$TMP/keep"
+KEEP_BIN="$KEEP_TMP/linux-bin"
+mkdir -p "$KEEP_BIN"
+cp "$SRC_BIN/curl" "$SRC_BIN/id" "$SRC_BIN/install" "$SRC_BIN/chown" "$KEEP_BIN/"
+cp "$FAKEBIN/uname" "$KEEP_BIN/"
+for tool in systemctl chgrp; do
+  printf '#!/usr/bin/env sh\nexit 0\n' >"$KEEP_BIN/$tool"
+  chmod +x "$KEEP_BIN/$tool"
+done
+keep_fail() {
+  echo "existing settings, $1: $2" >&2
+  cat "$KEEP_TMP/$1/install.log" >&2
+  exit 1
+}
+# run_keep NAME BIN [VAR=value ...]: run the installer over $KEEP_TMP/NAME.
+run_keep() {
+  keep_home="$KEEP_TMP/$1"
+  keep_bin="$2"
+  shift 2
+  : >"$keep_home/chown.calls"
+  env -i PATH="$keep_bin:/usr/bin:/bin" TMPDIR="$KEEP_TMP" FAKE_DIR="$KEEP_TMP" FAKE_CALLS="$keep_home/calls" \
+    CHOWN_CALLS="$keep_home/chown.calls" \
+    LATTICE_HOME="$keep_home" LATTICE_AGENT_SERVICE="lattice-agent-test-$$" \
+    LATTICE_AGENT_UNIT="$keep_home/agent.service" LATTICE_AGENT_PLIST="$keep_home/agent.plist" \
+    LATTICE_AGENT_SHA256="linux/amd64=$GOOD_SHA darwin/arm64=$GOOD_SHA" LATTICE_AGENT_SOURCES="$REL" \
+    "$@" "$INSTALL_SH" "$ROOT/scripts/install.sh" >"$keep_home/install.log" 2>&1 </dev/null
+}
+cp "$FIX/good" "$FIX/SHA256SUMS" "$KEEP_TMP/"
+# env_setting FILE KEY: the value a shell reads for KEY.
+env_setting() {
+  ( unset "$2"; . "$1"; eval "printf '%s' \"\${$2-(unset)}\"" )
+}
+expect_setting() {
+  got="$(env_setting "$KEEP_TMP/$1/lattice-agent.env" "$2")"
+  [ "$got" = "$3" ] || keep_fail "$1" "$2 is '$got', want '$3'"
+}
+# On a host without systemd the Linux form ends at the missing service manager,
+# after the env file is written.
+run_keep_linux() {
+  if run_keep "$1" "$KEEP_BIN" ${2+"$2"} ${3+"$3"}; then return 0; fi
+  grep -Fq "no supported service manager found" "$KEEP_TMP/$1/install.log" || keep_fail "$1" "install failed"
+}
+
+mkdir -p "$KEEP_TMP/linux"
+cat >"$KEEP_TMP/linux/lattice-agent.env" <<EOF
+LATTICE_SERVER='https://lattice.example.com'
+LATTICE_NODE_ID='node-keep'
+LATTICE_NODE_TOKEN='node-token-keep'
+LATTICE_NO_EXEC='1'
+LATTICE_LEVEL='observe'
+LATTICE_REPORT_FACTS=0
+LATTICE_DISABLE_COLLECTORS="certs,units"
+LATTICE_NOT_KNOWN_YET='it'\\''s \$(touch $PWNED) & <x>'
+LATTICE_EMPTY_SETTING=''
+LATTICE_UNREADABLE=one two
+OTHER_SETTING=1
+EOF
+# Twice, so that what the installer wrote is itself read back.
+for round in 1 2; do
+  run_keep_linux linux
+  expect_setting linux LATTICE_LEVEL observe
+  expect_setting linux LATTICE_NO_EXEC 1
+  expect_setting linux LATTICE_REPORT_FACTS 0
+  expect_setting linux LATTICE_DISABLE_COLLECTORS certs,units
+  expect_setting linux LATTICE_NOT_KNOWN_YET "it's \$(touch $PWNED) & <x>"
+  expect_setting linux LATTICE_ACCEPT_PUSHED_FALLBACKS 0
+  expect_setting linux LATTICE_HOME "$KEEP_TMP/linux"
+  [ "$(grep -c '^LATTICE_REPORT_FACTS=' "$KEEP_TMP/linux/lattice-agent.env")" = 1 ] || keep_fail linux "a setting is there twice"
+  [ "$(cat "$KEEP_TMP/linux/chown.calls")" = "chown 0:0 $KEEP_TMP/linux" ] || keep_fail linux "root is not made the owner of the home"
+  if [ "$round" = 1 ]; then
+    grep -Fq "cannot read LATTICE_UNREADABLE" "$KEEP_TMP/linux/install.log" || keep_fail linux "a setting was dropped without a word"
+  fi
+  if grep -Fq "cannot read LATTICE_EMPTY_SETTING" "$KEEP_TMP/linux/install.log"; then keep_fail linux "an empty setting is reported as unreadable"; fi
+done
+[ ! -e "$PWNED" ] || keep_fail linux "a setting's value was executed"
+# A value given to the run wins over the kept one, known to it or not.
+run_keep_linux linux LATTICE_LEVEL=private LATTICE_REPORT_FACTS=1
+expect_setting linux LATTICE_LEVEL private
+expect_setting linux LATTICE_REPORT_FACTS 1
+cp "$KEEP_TMP/linux/lattice-agent.env" "$KEEP_TMP/before.env"
+if run_keep linux "$KEEP_BIN" LATTICE_LEVEL=closed; then keep_fail linux "an unknown level was accepted"; fi
+grep -Fq "LATTICE_LEVEL must be open, observe or private: closed" "$KEEP_TMP/linux/install.log" || keep_fail linux "the refusal of a level is not clear"
+cmp -s "$KEEP_TMP/linux/lattice-agent.env" "$KEEP_TMP/before.env" || keep_fail linux "a refused run changed the env file"
+
+# With a run user the home stays as that setup needs it. Only systemd installs
+# have one.
+if [ -d /run/systemd/system ] && id -u daemon >/dev/null 2>&1; then
+  mkdir -p "$KEEP_TMP/run-user"
+  run_keep run-user "$KEEP_BIN" LATTICE_SERVER=https://lattice.example.com LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-keep \
+    LATTICE_AGENT_RUN_USER=daemon LATTICE_AGENT_RUN_GROUP=daemon || keep_fail run-user "install failed"
+  if grep -Fq "chown 0:0" "$KEEP_TMP/run-user/chown.calls"; then keep_fail run-user "root took the home of a run user"; fi
+fi
+
+# launchd reads the plist, so a setting changed there counts, whether this
+# installer wrote the file or a plist editor did.
+KEEP_MAC="$KEEP_TMP/mac"
+mkdir -p "$KEEP_MAC"
+cat >"$KEEP_MAC/lattice-agent.env" <<'EOF'
+LATTICE_SERVER='https://lattice.example.com'
+LATTICE_NODE_ID='node-keep'
+LATTICE_NODE_TOKEN='node-token-keep'
+LATTICE_NO_EXEC='0'
+LATTICE_LEVEL='open'
+LATTICE_CERT_TARGETS='only.example.com:443'
+EOF
+cat >"$KEEP_MAC/agent.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LATTICE_LEVEL</key>
+		<string>private</string>
+		<key>LATTICE_NODE_TOKEN</key>
+		<string>not-carried</string>
+		<key>LATTICE_NO_EXEC</key>
+		<string>1</string>
+		<key>LATTICE_NOT_KNOWN_YET</key>
+		<string>it's a&amp;b &lt;c&gt; &quot;d&quot; \e &amp;lt;</string>
+	</dict>
+	<key>Label</key>
+	<string>net.lattice.agent</string>
+</dict>
+</plist>
+EOF
+for round in 1 2; do
+  run_keep mac "$SRC_BIN" || keep_fail mac "install failed"
+  expect_setting mac LATTICE_LEVEL private
+  expect_setting mac LATTICE_NO_EXEC 1
+  expect_setting mac LATTICE_CERT_TARGETS only.example.com:443
+  expect_setting mac LATTICE_NODE_TOKEN node-token-keep
+  expect_setting mac LATTICE_NOT_KNOWN_YET "it's a&b <c> \"d\" \\e &lt;"
+  for expected in \
+    '<key>LATTICE_LEVEL</key><string>private</string>' \
+    '<key>LATTICE_NO_EXEC</key><string>1</string>' \
+    '<key>LATTICE_CERT_TARGETS</key><string>only.example.com:443</string>' \
+    '<key>LATTICE_NODE_TOKEN</key><string>node-token-keep</string>' \
+    '<key>LATTICE_NOT_KNOWN_YET</key><string>it&apos;s a&amp;b &lt;c&gt; &quot;d&quot; \e &amp;lt;</string>' \
+    "<key>LATTICE_HOME</key><string>$KEEP_MAC</string>"
+  do
+    [ "$(grep -Fc "$expected" "$KEEP_MAC/agent.plist")" = 1 ] || keep_fail mac "the plist does not have once: $expected"
+  done
+  [ "$(cat "$KEEP_MAC/chown.calls")" = "chown 0:0 $KEEP_MAC" ] || keep_fail mac "root is not made the owner of the home"
+done
+if have_plutil="$(command -v plutil)"; then
+  "$have_plutil" -lint "$KEEP_MAC/agent.plist" >/dev/null || keep_fail mac "the plist is not valid"
+fi
+if ls "$KEEP_TMP" | grep -q lattice-agent-plist; then keep_fail mac "a temporary settings file was left"; fi
+cp "$KEEP_MAC/agent.plist" "$KEEP_TMP/before.plist"
+printf 'bplist00' >"$KEEP_MAC/agent.plist"
+if run_keep mac "$SRC_BIN"; then keep_fail mac "a plist it cannot read was replaced"; fi
+grep -Fq "is a binary plist" "$KEEP_MAC/install.log" || keep_fail mac "the refusal of a binary plist is not clear"
 
 printf 'install integrity contract ok\n'

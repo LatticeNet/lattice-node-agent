@@ -368,13 +368,20 @@ behavior through environment variables. `scripts/install.sh` persists most of
 these into `/opt/lattice/lattice-agent.env` (or the platform equivalent) so the
 service keeps the same behavior after restart.
 
-Three of the keys listed below are **not** persisted, as of 2026-08-19:
-`LATTICE_SINGBOX_META`, `LATTICE_SINGBOX_STATS_API`, and
-`LATTICE_PROXY_USAGE_SECRET_FILE` appear nowhere in `scripts/install.sh`, in
-neither the env heredoc nor the reconfigure preserve list. Set one of them and
-the agent honors it for the current process only; the next install or service
-restart drops it silently. Until the installer is fixed, write those three into
-the env file by hand after install, and re-apply them after any reconfigure.
+A later run keeps every `LATTICE_*` setting it finds in the existing install,
+also one it does not know, such as `LATTICE_REPORT_FACTS`,
+`LATTICE_DISABLE_COLLECTORS`, `LATTICE_CERT_TARGETS`, `LATTICE_SINGBOX_META` or
+`LATTICE_SINGBOX_STATS_API`. To set one of those, write it into the env file by
+hand (on macOS into the `EnvironmentVariables` of
+`/Library/LaunchDaemons/net.lattice.agent.plist`, which launchd reads and which
+wins over the env file on a later run) and restart the agent. launchd reads a
+changed plist only after `launchctl bootout system <plist>` and
+`launchctl bootstrap system <plist>`; `--restart` does not reload it. A value
+given to the installer wins over the existing one. A line the installer cannot read is
+named in a warning.
+
+`LATTICE_HOME` (default `/opt/lattice`) belongs to root with mode 0750 after
+every run, unless `LATTICE_AGENT_RUN_USER` is set.
 
 The full list:
 
