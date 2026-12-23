@@ -24,8 +24,14 @@ cat >"$FAKEBIN/chown" <<'SH'
 printf 'chown %s\n' "$*" >>"${CHOWN_CALLS:-/dev/null}"
 SH
 chmod +x "$FAKEBIN/chown"
-# The installer waits before it judges a started service; the tests do not.
-printf '#!/usr/bin/env sh\nexit 0\n' >"$FAKEBIN/sleep"
+# The installer waits before it judges a started service. The tests do not: the
+# clock of the fake service manager below goes on instead.
+cat >"$FAKEBIN/sleep" <<'SH'
+#!/usr/bin/env sh
+[ -n "${SVC_STATE:-}" ] || exit 0
+clock="$(cat "$SVC_STATE.clock" 2>/dev/null || echo 0)"
+echo "$((clock + $1))" >"$SVC_STATE.clock"
+SH
 chmod +x "$FAKEBIN/sleep"
 
 cat >"$FAKEBIN/id" <<'SH'
@@ -364,10 +370,7 @@ cp "$1" "$2"
 SH
 chmod +x "$DARWIN_BIN/install"
 
-cat >"$DARWIN_BIN/launchctl" <<'SH'
-#!/usr/bin/env sh
-exit 0
-SH
+printf '#!/usr/bin/env sh\n[ "$1" != print ] || printf "\\tstate = running\\n\\tpid = 100\\n"\n' >"$DARWIN_BIN/launchctl"
 chmod +x "$DARWIN_BIN/launchctl"
 
 special_server='https://lattice.example.com/control?x=1&y=<node>'
@@ -449,7 +452,7 @@ for helper in status restart; do
     exit 1
   fi
 done
-printf '#!/usr/bin/env sh\nexit 0\n' >"$DARWIN_BIN/launchctl"
+printf '#!/usr/bin/env sh\n[ "$1" != print ] || printf "\\tstate = running\\n\\tpid = 100\\n"\n' >"$DARWIN_BIN/launchctl"
 
 # ---- ordered sources and rendered digests (design 31 S6) -------------------
 # A darwin/arm64 install against one fake downloader that serves fixtures by
@@ -961,22 +964,38 @@ mkdir -p "$KEEP_BIN"
 cp "$SRC_BIN/curl" "$SRC_BIN/id" "$SRC_BIN/install" "$SRC_BIN/chown" "$SRC_BIN/sleep" "$KEEP_BIN/"
 cp "$FAKEBIN/uname" "$KEEP_BIN/"
 printf '#!/usr/bin/env sh\nexit 0\n' >"$KEEP_BIN/chgrp"
-# A service manager that records its calls. While SVC_FAILS names a file that
-# holds the new binary, a start fails (SVC_HOW=start) or the service does not
-# stay up (SVC_HOW=crash); SVC_FAILS=always fails every start.
+# A service manager that records its calls and keeps one service in $SVC_STATE:
+# the time it started, by the clock of the fake sleep. While SVC_FAILS names a
+# file that holds the new binary, a start fails (SVC_HOW=start), the service
+# exits at once (SVC_HOW=crash) or after 20 seconds, to be started again as
+# another process (SVC_HOW=late). SVC_FAILS=always is so for every binary.
 cat >"$KEEP_BIN/systemctl" <<'SH'
 #!/usr/bin/env sh
 [ -z "${SVC_CALLS:-}" ] || printf '%s\n' "${0##*/} $*" >>"$SVC_CALLS"
-bad=0
+[ -n "${SVC_STATE:-}" ] || exit 0
+bad=""
 case "${SVC_FAILS:-}" in
   "") ;;
-  always) bad=1 ;;
-  *) ! grep -q "fake lattice agent" "$SVC_FAILS" 2>/dev/null || bad=1 ;;
+  always) bad="$SVC_HOW" ;;
+  *) ! grep -q "fake lattice agent" "$SVC_FAILS" 2>/dev/null || bad="$SVC_HOW" ;;
 esac
-[ "$bad" = 1 ] || exit 0
-case "$SVC_HOW $*" in
-  start\ enable*|start\ bootstrap*|start\ load*|crash\ is-active*) exit 1 ;;
-  crash\ print*) printf '\tstate = spawn scheduled\n' ;;
+clock="$(cat "$SVC_STATE.clock" 2>/dev/null || echo 0)"
+pid=0
+if [ -f "$SVC_STATE" ]; then
+  pid=100
+  if [ "$bad" = crash ]; then pid=0; fi
+  if [ "$bad" = late ] && [ "$((clock - $(cat "$SVC_STATE")))" -ge 20 ]; then pid=200; fi
+fi
+case "$1" in
+  stop|bootout|unload) rm -f "$SVC_STATE" ;;
+  enable|bootstrap|load)
+    [ "$bad" != start ] || { echo "the fake service does not start" >&2; exit 1; }
+    [ -f "$SVC_STATE" ] || echo "$clock" >"$SVC_STATE" ;;
+  is-active) [ "$pid" != 0 ] || exit 3 ;;
+  show) echo "MainPID=$pid" ;;
+  print)
+    [ -f "$SVC_STATE" ] || exit 113
+    if [ "$pid" = 0 ]; then printf '\tstate = spawn scheduled\n'; else printf '\tstate = running\n\tpid = %s\n' "$pid"; fi ;;
 esac
 SH
 chmod +x "$KEEP_BIN/chgrp" "$KEEP_BIN/systemctl"
@@ -984,6 +1003,12 @@ KEEP_MAC_BIN="$KEEP_TMP/mac-bin"
 mkdir -p "$KEEP_MAC_BIN"
 cp "$SRC_BIN/curl" "$SRC_BIN/id" "$SRC_BIN/uname" "$SRC_BIN/chown" "$SRC_BIN/sleep" "$KEEP_MAC_BIN/"
 cp "$KEEP_BIN/systemctl" "$KEEP_MAC_BIN/launchctl"
+# The systemd form runs on every host: this copy of the installer takes a
+# temporary directory for the one that says systemd is running. Its unit and
+# drop-ins are in the home of the test.
+SYSTEMD_SH="$KEEP_TMP/install-systemd.sh"
+mkdir -p "$KEEP_TMP/run-systemd"
+sed "s#/run/systemd/system#$KEEP_TMP/run-systemd#g" "$ROOT/scripts/install.sh" >"$SYSTEMD_SH"
 keep_fail() {
   echo "existing settings, $1: $2" >&2
   cat "$KEEP_TMP/$1/install.log" >&2
@@ -997,11 +1022,19 @@ run_keep() {
   : >"$keep_home/chown.calls"
   : >"$keep_home/svc.calls"
   env -i PATH="$keep_bin:/usr/bin:/bin" TMPDIR="$KEEP_TMP" FAKE_DIR="$KEEP_TMP" FAKE_CALLS="$keep_home/calls" \
-    CHOWN_CALLS="$keep_home/chown.calls" SVC_CALLS="$keep_home/svc.calls" \
+    CHOWN_CALLS="$keep_home/chown.calls" SVC_CALLS="$keep_home/svc.calls" SVC_STATE="$keep_home.svc" \
     LATTICE_HOME="$keep_home" LATTICE_AGENT_SERVICE="lattice-agent-test-$$" \
     LATTICE_AGENT_UNIT="$keep_home/agent.service" LATTICE_AGENT_PLIST="$keep_home/agent.plist" \
     LATTICE_AGENT_SHA256="linux/amd64=$GOOD_SHA darwin/arm64=$GOOD_SHA" LATTICE_AGENT_SOURCES="$REL" \
     "$@" "$INSTALL_SH" "${KEEP_INSTALLER:-$ROOT/scripts/install.sh}" >"$keep_home/install.log" 2>&1 </dev/null
+}
+# run_systemd is run_keep in the systemd form.
+run_systemd() {
+  KEEP_INSTALLER="$SYSTEMD_SH"
+  systemd_rc=0
+  run_keep "$@" || systemd_rc=$?
+  unset KEEP_INSTALLER
+  return "$systemd_rc"
 }
 cp "$FIX/good" "$FIX/SHA256SUMS" "$KEEP_TMP/"
 # env_setting FILE KEY: the value a shell reads for KEY.
@@ -1066,9 +1099,9 @@ cmp -s "$KEEP_TMP/linux/lattice-agent.env" "$KEEP_TMP/before.env" || keep_fail l
 
 # With a run user the home stays as that setup needs it. Only systemd installs
 # have one.
-if [ -d /run/systemd/system ] && id -u daemon >/dev/null 2>&1; then
+if id -u daemon >/dev/null 2>&1; then
   mkdir -p "$KEEP_TMP/run-user"
-  run_keep run-user "$KEEP_BIN" LATTICE_SERVER=https://lattice.example.com LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-keep \
+  run_systemd run-user "$KEEP_BIN" LATTICE_SERVER=https://lattice.example.com LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-keep \
     LATTICE_AGENT_RUN_USER=daemon LATTICE_AGENT_RUN_GROUP=daemon || keep_fail run-user "install failed"
   if grep -Fq "chown 0:0" "$KEEP_TMP/run-user/chown.calls"; then keep_fail run-user "root took the home of a run user"; fi
 fi
@@ -1342,21 +1375,19 @@ for name in unverified-svc unverified-mac; do
   if run_keep "$name" "$keep_path" LATTICE_AGENT_SOURCES="r=https://release-down.example.com/x"; then keep_fail "$name" "installed without a source"; fi
   [ ! -s "$KEEP_TMP/$name/svc.calls" ] || keep_fail "$name" "a failed download reached the service: $(cat "$KEEP_TMP/$name/svc.calls")"
 done
-if [ -d /run/systemd/system ]; then
-  ACCOUNT_BIN="$KEEP_TMP/account-bin"
-  cp -R "$KEEP_BIN" "$ACCOUNT_BIN"
-  printf '#!/usr/bin/env sh\n[ "$*" = "-u" ] || exit 1\necho 0\n' >"$ACCOUNT_BIN/id"
-  for tool in useradd groupadd adduser addgroup; do
-    printf '#!/usr/bin/env sh\nprintf "%%s\\n" "${0##*/} $*" >>"$SVC_CALLS"\n' >"$ACCOUNT_BIN/$tool"
-    chmod +x "$ACCOUNT_BIN/$tool"
-  done
-  keep_env account
-  if run_keep account "$ACCOUNT_BIN" LATTICE_AGENT_RUN_USER=lattice-no-such LATTICE_AGENT_SOURCES="r=https://release-down.example.com/x"; then keep_fail account "installed without a source"; fi
-  [ ! -s "$KEEP_TMP/account/svc.calls" ] || keep_fail account "a failed download made an account"
-  run_keep account "$ACCOUNT_BIN" LATTICE_AGENT_RUN_USER=lattice-no-such || keep_fail account "install failed"
-  grep -q '^useradd .*lattice-no-such' "$KEEP_TMP/account/svc.calls" || keep_fail account "the account was not made"
-  grep -Fxq "Group=lattice-no-such" "$KEEP_TMP/account/agent.service" || keep_fail account "the unit has no group"
-fi
+ACCOUNT_BIN="$KEEP_TMP/account-bin"
+cp -R "$KEEP_BIN" "$ACCOUNT_BIN"
+printf '#!/usr/bin/env sh\n[ "$*" = "-u" ] || exit 1\necho 0\n' >"$ACCOUNT_BIN/id"
+for tool in useradd groupadd adduser addgroup; do
+  printf '#!/usr/bin/env sh\nprintf "%%s\\n" "${0##*/} $*" >>"$SVC_CALLS"\n' >"$ACCOUNT_BIN/$tool"
+  chmod +x "$ACCOUNT_BIN/$tool"
+done
+keep_env account
+if run_systemd account "$ACCOUNT_BIN" LATTICE_AGENT_RUN_USER=lattice-no-such LATTICE_AGENT_SOURCES="r=https://release-down.example.com/x"; then keep_fail account "installed without a source"; fi
+[ ! -s "$KEEP_TMP/account/svc.calls" ] || keep_fail account "a failed download made an account"
+run_systemd account "$ACCOUNT_BIN" LATTICE_AGENT_RUN_USER=lattice-no-such || keep_fail account "install failed"
+grep -q '^useradd .*lattice-no-such' "$KEEP_TMP/account/svc.calls" || keep_fail account "the account was not made"
+grep -Fxq "Group=lattice-no-such" "$KEEP_TMP/account/agent.service" || keep_fail account "the unit has no group"
 
 # A value of this run does not stand in for one the env file lacks.
 keep_env not-mine
@@ -1399,9 +1430,8 @@ grep -Fq '<key>HTTPS_PROXY</key><string>http://u:secret@p:2</string>' "$KEEP_TMP
 grep -Fq '<key>no_proxy</key><string>c</string>' "$KEEP_TMP/proxy-mac/agent.plist" || keep_fail proxy-mac "no_proxy is not in the plist"
 run_keep proxy-mac "$KEEP_MAC_BIN" || keep_fail proxy-mac "second install failed"
 if grep -Fq "not kept" "$KEEP_TMP/proxy-mac/install.log"; then keep_fail proxy-mac "an install of its own names dropped settings"; fi
-if [ -d /run/systemd/system ]; then
-  keep_env unit "LATTICE_LOG_PATH_ALLOW=/a b" 'LATTICE_NOTE=x$HOME\y' 'LATTICE_QUOTED="it'"'"'s $HOME"' "LATTICE_LAST='kept'"
-  cat >"$KEEP_TMP/unit/agent.service" <<EOF
+keep_env unit "LATTICE_LOG_PATH_ALLOW=/a b" 'LATTICE_NOTE=x$HOME\y' 'LATTICE_QUOTED="it'"'"'s $HOME"' "LATTICE_LAST='kept'"
+cat >"$KEEP_TMP/unit/agent.service" <<EOF
 [Service]
 Type=simple
 EnvironmentFile=$KEEP_TMP/unit/lattice-agent.env
@@ -1413,21 +1443,20 @@ ExecStart=/x/lattice-agent -interval 5s -token=secret
 LimitNOFILE=1024
 Restart=always
 EOF
-  run_keep unit "$KEEP_BIN" || keep_fail unit "install failed"
-  for name in "Environment=SSL_CERT_FILE" "Environment=A" "argument -interval" "argument -token" LimitNOFILE; do expect_named unit "$name"; done
-  if grep -E 'not kept.*(HTTPS_PROXY|LATTICE_REPORT_FACTS|Restart|Type)' "$KEEP_TMP/unit/install.log"; then keep_fail unit "a kept line is named as dropped"; fi
-  for round in 1 2; do
-    expect_setting unit HTTPS_PROXY 'http://p:2/?a=b&c=d'
-    expect_setting unit LATTICE_REPORT_FACTS 0
-    # As systemd reads the lines, which is what the agent ran with.
-    expect_setting unit LATTICE_LOG_PATH_ALLOW "/a b"
-    expect_setting unit LATTICE_NOTE 'x$HOMEy'
-    expect_setting unit LATTICE_QUOTED 'it'"'"'s $HOME'
-    expect_setting unit LATTICE_LAST kept
-    run_keep unit "$KEEP_BIN" || keep_fail unit "second install failed"
-  done
-  if grep -Fq "not kept" "$KEEP_TMP/unit/install.log"; then keep_fail unit "an install of its own names dropped settings"; fi
-fi
+run_systemd unit "$KEEP_BIN" || keep_fail unit "install failed"
+for name in "Environment=SSL_CERT_FILE" "Environment=A" "argument -interval" "argument -token" LimitNOFILE; do expect_named unit "$name"; done
+if grep -E 'not kept.*(HTTPS_PROXY|LATTICE_REPORT_FACTS|Restart|Type)' "$KEEP_TMP/unit/install.log"; then keep_fail unit "a kept line is named as dropped"; fi
+for round in 1 2; do
+  expect_setting unit HTTPS_PROXY 'http://p:2/?a=b&c=d'
+  expect_setting unit LATTICE_REPORT_FACTS 0
+  # As systemd reads the lines, which is what the agent ran with.
+  expect_setting unit LATTICE_LOG_PATH_ALLOW "/a b"
+  expect_setting unit LATTICE_NOTE 'x$HOMEy'
+  expect_setting unit LATTICE_QUOTED 'it'"'"'s $HOME'
+  expect_setting unit LATTICE_LAST kept
+  run_systemd unit "$KEEP_BIN" || keep_fail unit "second install failed"
+done
+if grep -Fq "not kept" "$KEEP_TMP/unit/install.log"; then keep_fail unit "an install of its own names dropped settings"; fi
 
 # The new files are complete beside their targets before the service stops. A
 # start that fails puts the old ones back and starts them.
@@ -1466,10 +1495,9 @@ esac
 exec /bin/cp "$@"
 SH
 chmod +x "$FULL_BIN/cp"
-managers="mac"
-[ ! -d /run/systemd/system ] || managers="mac systemd"
-for manager in $managers; do
-  if [ "$manager" = mac ]; then keep_path="$KEEP_MAC_BIN"; unit=agent.plist; stop="launchctl bootout"; else keep_path="$KEEP_BIN"; unit=agent.service; stop="systemctl stop"; fi
+for manager in mac systemd; do
+  unset KEEP_INSTALLER
+  if [ "$manager" = mac ]; then keep_path="$KEEP_MAC_BIN"; unit=agent.plist; stop="launchctl bootout"; else keep_path="$KEEP_BIN"; unit=agent.service; stop="systemctl stop"; KEEP_INSTALLER="$SYSTEMD_SH"; fi
   old_install "swap-$manager"
   run_keep "swap-$manager" "$keep_path" || keep_fail "swap-$manager" "install failed"
   cmp -s "$KEEP_TMP/swap-$manager/lattice-agent" "$FIX/good" || keep_fail "swap-$manager" "the new binary is not in place"

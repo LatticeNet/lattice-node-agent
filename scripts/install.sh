@@ -1288,7 +1288,7 @@ EOF
     # dead-man timer reads. The unit stays Type=simple without WatchdogSec,
     # so an older binary installed under this drop-in later runs as before.
     # Agent updates write the same file.
-    keepalive_dropin_dir="/etc/systemd/system/${service_name}.service.d"
+    keepalive_dropin_dir="$unit_path.d"
     keepalive_dropin="$keepalive_dropin_dir/10-lattice-keepalive.conf"
     cat >"$new_dropin" <<EOF || die "cannot write to $tmp_dir"
 # Written by the Lattice agent installer or an agent update.
