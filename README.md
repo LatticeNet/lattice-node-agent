@@ -476,22 +476,8 @@ missing checksum manifest aborts the install before the binary is written.
   `LATTICE_ACCEPT_PUSHED_FALLBACKS=1` also accepts the list the server sends:
   the agent stores it in `fallback-servers.json` in its state directory, uses
   it across restarts, and forgets it when the server sends an empty one.
-  Without the variable the server's list is ignored, and a stored one is
-  renamed to `fallback-servers.json.ignored` at start and never read.
-  A previous version of the agent reads only `fallback-servers.json`. When you
-  go back to one, stop the agent, put the previous binary in place, rename the
-  file in the state directory, and only then start it, because the newer
-  version would move the file aside again:
-
-  ```sh
-  systemctl stop lattice-agent
-  # put the previous binary at /opt/lattice/lattice-agent here
-  mv /opt/lattice/state/fallback-servers.json.ignored /opt/lattice/state/fallback-servers.json
-  systemctl start lattice-agent
-  ```
-
-  The update guard, which restores the previous binary by itself, does not
-  rename the file.
+  Without the variable the server's list is ignored. A stored one stays where
+  it is, unread and unchanged, and the agent's log names it once at start.
 - `LATTICE_AGENT_RUN_USER` / `LATTICE_AGENT_RUN_GROUP` configure an optional
   non-root systemd service identity during install or reconfigure.
 - `LATTICE_AGENT_ALLOW_TERMINAL=1` enables audited browser terminal sessions.

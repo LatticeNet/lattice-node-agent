@@ -27,11 +27,8 @@ import (
 // primary name does not resolve still reaches a fallback.
 
 const (
-	fallbackServersFile = "fallback-servers.json"
-	// fallbackServersIgnoredFile is where a stored list goes on a node that
-	// does not accept pushed fallbacks. The agent never reads it.
-	fallbackServersIgnoredFile = fallbackServersFile + ".ignored"
-	acceptPushedFallbacksEnv   = "LATTICE_ACCEPT_PUSHED_FALLBACKS"
+	fallbackServersFile      = "fallback-servers.json"
+	acceptPushedFallbacksEnv = "LATTICE_ACCEPT_PUSHED_FALLBACKS"
 
 	maxFallbackServers     = 8
 	maxFallbackServersFile = 16 << 10
@@ -66,8 +63,8 @@ type controlPlanes struct {
 }
 
 // openControlPlanes builds the rotation for a starting agent. The stored list
-// of pushed fallbacks is used only where the node accepts them; elsewhere it
-// is moved aside.
+// of pushed fallbacks is read only where the node accepts them; elsewhere it
+// stays as it is, for an agent that reads it.
 func openControlPlanes(cfg agentConfig, stateDir string) *controlPlanes {
 	var persisted []string
 	if cfg.AcceptPushedFallbacks {
@@ -75,10 +72,11 @@ func openControlPlanes(cfg agentConfig, stateDir string) *controlPlanes {
 		if persisted, err = loadFallbackServers(stateDir); err != nil {
 			log.Printf("warning: ignoring persisted fallback control-plane URLs: %v", err)
 		}
-	} else if moved, err := setAsideFallbackServers(stateDir); err != nil {
-		log.Printf("warning: stored fallback control-plane URLs are not used, but could not be moved aside: %v", err)
-	} else if moved {
-		log.Printf("control plane: stored fallback URLs moved to %s and not used; set %s=1 to accept the server's list", fallbackServersIgnoredFile, acceptPushedFallbacksEnv)
+	} else if stateDir != "" {
+		stored := filepath.Join(stateDir, fallbackServersFile)
+		if _, err := os.Lstat(stored); err == nil {
+			log.Printf("control plane: ignoring the stored fallback URLs in %s; set %s=1 to accept the server's list", stored, acceptPushedFallbacksEnv)
+		}
 	}
 	planes := newControlPlanes(cfg.Server, splitComma(cfg.FallbackServers), persisted, stateDir, cfg.AllowInsecureHTTP)
 	planes.ignorePushed = !cfg.AcceptPushedFallbacks
@@ -316,19 +314,6 @@ func loadFallbackServers(stateDir string) ([]string, error) {
 		return nil, fmt.Errorf("parse %s: %w", fallbackServersFile, err)
 	}
 	return doc.FallbackServers, nil
-}
-
-// setAsideFallbackServers renames the stored list so that no later start reads
-// it, and reports whether there was one.
-func setAsideFallbackServers(stateDir string) (bool, error) {
-	if stateDir == "" {
-		return false, nil
-	}
-	err := os.Rename(filepath.Join(stateDir, fallbackServersFile), filepath.Join(stateDir, fallbackServersIgnoredFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	return err == nil, err
 }
 
 func saveFallbackServers(stateDir string, servers []string) error {
