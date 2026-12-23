@@ -420,8 +420,9 @@ missing checksum manifest aborts the install before the binary is written.
     server-set debug mode, IP discovery script (a local one included),
     server-chosen IP resolvers or pushed fallbacks. Checks still run.
   - `private` sends a hello and a heartbeat every five minutes with the agent
-    version and the OS family, and calls no other endpoint. Locally it still
-    re-resolves WireGuard peers. The agent is updated by hand.
+    version and the OS family, and calls no other endpoint. The only names it
+    looks up are those of its servers, so WireGuard peers with a DNS name are
+    not re-resolved. The agent is updated by hand.
 
   Hello and heartbeat carry `level` and, for the last two, `withheld`: the
   sorted names of what the level leaves out.

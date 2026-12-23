@@ -32,7 +32,6 @@ func runPrivate(ctx context.Context, cfg agentConfig, interval time.Duration) {
 	if wd := armWatchdog(sdNotify); wd > 0 {
 		go runWatchdog(ctx, health, wd, loopStallBound(interval), sdNotify)
 	}
-	startWGRefresh(ctx, cfg)
 	log.Printf("lattice-agent level=%s: sending a hello and a heartbeat every %s with the agent version and the OS family, and requesting nothing", cfg.Level, interval)
 
 	hello := func(c agentConfig) error {

@@ -61,6 +61,10 @@ func applyLevel(cfg *agentConfig) {
 	if cfg.withholds(model.AgentWithheldFallbacks) {
 		cfg.AcceptPushedFallbacks = false
 	}
+	if cfg.Level == model.AgentLevelPrivate {
+		// The only names a private node looks up are those of its servers.
+		cfg.WGReresolveInterval = 0
+	}
 	if cfg.withholds(model.AgentWithheldIPScript) {
 		cfg.ipScript = ""
 		if isIPModeScript(cfg.IPMode) {

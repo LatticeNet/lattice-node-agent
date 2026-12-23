@@ -30,7 +30,8 @@ func TestParseLevel(t *testing.T) {
 }
 
 func TestApplyLevelOnlyTakesAway(t *testing.T) {
-	allowed := agentConfig{AllowExec: true, AllowRoot: true, AllowTerminal: true, AcceptPushedFallbacks: true, IPMode: "Script", ipScript: "echo 1"}
+	allowed := agentConfig{AllowExec: true, AllowRoot: true, AllowTerminal: true, AcceptPushedFallbacks: true, IPMode: "Script", ipScript: "echo 1",
+		WGReresolveInterval: time.Minute}
 	for _, level := range []string{model.AgentLevelObserve, model.AgentLevelPrivate} {
 		cfg := allowed
 		cfg.Level = level
@@ -38,6 +39,9 @@ func TestApplyLevelOnlyTakesAway(t *testing.T) {
 		if cfg.AllowExec || cfg.AllowRoot || cfg.AllowTerminal || cfg.AcceptPushedFallbacks || cfg.ipScript != "" || cfg.IPMode != model.NodeIPModeAuto ||
 			!cfg.NoExec || !cfg.NoBeacon || !cfg.NoPrefetch || !cfg.NoLogTail {
 			t.Errorf("%s left something open: %+v", level, cfg)
+		}
+		if wantLookups := level != model.AgentLevelPrivate; (cfg.WGReresolveInterval > 0) != wantLookups {
+			t.Errorf("%s: WireGuard peers looked up every %s", level, cfg.WGReresolveInterval)
 		}
 	}
 	open := allowed
