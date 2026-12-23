@@ -363,13 +363,18 @@ func readUID(dir string) string {
 	return "unknown"
 }
 
-// serviceID builds "service:<node>/<supervisor>/<part>...". A part keeps every
-// character the server's id grammar allows. When something had to be replaced
-// or cut, the id ends in a hash of the real parts, so two names that look the
-// same after replacement stay two services.
+// serviceID builds "service:<node>/<supervisor>/<part>...".
 func serviceID(nodeID, supervisor string, parts ...string) string {
+	return entityID("service:"+nodeID+"/"+supervisor, parts...)
+}
+
+// entityID appends the parts to head. A part keeps every character the
+// server's id grammar allows. When something had to be replaced or cut, the id
+// ends in a hash of the real parts, so two names that look the same after
+// replacement stay two entities.
+func entityID(head string, parts ...string) string {
 	changed := false
-	id := "service:" + nodeID + "/" + supervisor
+	id := head
 	for _, part := range parts {
 		if part == "" {
 			changed = true
