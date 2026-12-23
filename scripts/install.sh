@@ -49,10 +49,12 @@ for a in "$@"; do
 done
 [ "${LATTICE_AGENT_UNINSTALL:-}" = "1" ] && action="uninstall"
 
-# A message that nobody can read any more does not end the run.
-log()  { echo "  ▸ $*" || :; }
-ok()   { echo "  ✓ $*" || :; }
-die()  { echo "lattice-agent: $*" >&2 || :; exit 1; }
+# A message that nobody can read any more does not end the run. Each is printed
+# by a subshell, because some shells keep text they could not write and add it to
+# the output of the next command substitution.
+log()  { ( echo "  ▸ $*" ) 2>/dev/null || :; }
+ok()   { ( echo "  ✓ $*" ) 2>/dev/null || :; }
+die()  { ( echo "lattice-agent: $*" >&2 ) || :; exit 1; }
 
 case "$service_name" in
   ""|.*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*)
@@ -577,8 +579,12 @@ link_or_copy() {
   [ -L "$1" ] || cmp -s "$1" "$2"
 }
 
-# rename_over FILE PLACE. When both are names of one file, rename(2) leaves both.
-rename_over() { mv -f "$1" "$2" && rm -f "$1"; }
+# rename_over FILE PLACE. When both are names of one file, rename(2) leaves both
+# and some versions of mv refuse, so then FILE is only removed.
+rename_over() {
+  if [ "$(file_number "$1")" = "$(file_number "$2")" ]; then rm -f "$1"; else mv -f "$1" "$2"; fi
+}
+file_number() { ls -di "$1" 2>/dev/null | awk '{ print $1 }'; }
 
 # load_env_settings FILE carries the settings of an env file that the plist
 # does not have. On Linux and FreeBSD there is no plist and it has them all.
@@ -1805,6 +1811,5 @@ fi
 ok "$kind service enabled (boot autostart) + started"
 [ "$kind" != systemd ] || systemctl --no-pager --lines=15 status "$service_name" || true
 
-echo || :
 ok "lattice-agent ${version} installed under $LATTICE_HOME for node ${node_id}"
-echo "    status: sh install.sh --status    restart: sh install.sh --restart" || :
+log "status: sh install.sh --status    restart: sh install.sh --restart"

@@ -973,6 +973,15 @@ cat >"$KEEP_BIN/systemctl" <<'SH'
 #!/usr/bin/env sh
 [ -z "${SVC_CALLS:-}" ] || printf '%s\n' "${0##*/} $*" >>"$SVC_CALLS"
 [ -n "${SVC_STATE:-}" ] || exit 0
+# wait_until TEST...: at most 30 seconds, then the installer is killed.
+wait_until() {
+  tries=0
+  while ! "$@"; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 300 ]; then echo "the test waited too long for: $*" >&2; kill -9 "$PPID"; exit 1; fi
+    /bin/sleep 0.1
+  done
+}
 bad=""
 case "${SVC_FAILS:-}" in
   "") ;;
@@ -991,14 +1000,14 @@ case "$1" in
     # SVC_GONE=pipe waits until nobody reads the installer's output any more,
     # and SVC_GONE=terminal also hangs up the installer's process group.
     if [ -n "${SVC_GONE:-}" ] && [ ! -e "$SVC_STATE.told" ]; then
-      while [ ! -e "$SVC_STATE.closed" ]; do /bin/sleep 0.05; done
+      wait_until [ -e "$SVC_STATE.closed" ]
       : >"$SVC_STATE.told"
       if [ "$SVC_GONE" = terminal ]; then trap '' HUP; kill -HUP 0; fi
     fi
     # SVC_PAUSE holds the run here until the file is gone.
     if [ -n "${SVC_PAUSE:-}" ]; then
       : >"$SVC_PAUSE.reached"
-      while [ -e "$SVC_PAUSE" ]; do /bin/sleep 0.05; done
+      wait_until [ ! -e "$SVC_PAUSE" ]
     fi
     rm -f "$SVC_STATE" ;;
   enable|bootstrap|load)
@@ -1674,7 +1683,7 @@ run_gone() {
   shift 3
   KEEP_GROUP="$NEW_GROUP"
   { gone_rc=0; keep_cmd "$gone_name" "$gone_bin" SVC_GONE="$gone_how" "$@" 2>&1 </dev/null || gone_rc=$?; echo "$gone_rc" >"$KEEP_TMP/$gone_name.rc"; } | \
-    sh -c 'sed "/moving the new files in place/q" >"$1"; exec <&-; : >"$2"' sh "$KEEP_TMP/$gone_name/install.log" "$KEEP_TMP/$gone_name.svc.closed"
+    sh -c 'while IFS= read -r line; do printf "%s\n" "$line"; case "$line" in *"moving the new files in place"*) break ;; esac; done >"$1"; exec <&-; : >"$2"' sh "$KEEP_TMP/$gone_name/install.log" "$KEEP_TMP/$gone_name.svc.closed"
   unset KEEP_GROUP
   gone_rc="$(cat "$KEEP_TMP/$gone_name.rc")"
 }
@@ -1782,7 +1791,12 @@ for manager in mac systemd; do
   pause="$KEEP_TMP/$name.pause"
   : >"$pause"
   ( run_keep "$name" "$keep_path" SVC_PAUSE="$pause"; echo "$?" >"$KEEP_TMP/$name.rc" ) &
-  while [ ! -e "$pause.reached" ]; do sleep 0.1; done
+  tries=0
+  while [ ! -e "$pause.reached" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -le 300 ] || keep_fail "$name" "the first run did not stop the service within 30 seconds"
+    sleep 0.1
+  done
   ls -A "$KEEP_TMP/$name" >"$KEEP_TMP/$name.files"
   second_rc=0
   keep_cmd "$name" "$keep_path" >"$KEEP_TMP/$name.second" 2>&1 </dev/null || second_rc=$?
