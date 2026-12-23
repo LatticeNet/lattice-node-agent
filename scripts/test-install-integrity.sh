@@ -1009,11 +1009,16 @@ case "$1" in
       : >"$SVC_PAUSE.reached"
       wait_until [ ! -e "$SVC_PAUSE" ]
     fi
+    # It prints before it acts, and a signal for that ends it there.
+    echo "stopping the fake service"
+    echo stopped >>"$SVC_CALLS"
     # launchd lets go of a service some seconds after bootout returned.
     [ "$1" != bootout ] || echo "$((clock + 5))" >"$SVC_STATE.leaving"
     rm -f "$SVC_STATE" ;;
   enable|bootstrap|load)
     [ "$clock" -ge "$(cat "$SVC_STATE.leaving" 2>/dev/null || echo 0)" ] || { echo "the old service is still there" >&2; exit 5; }
+    # A manager may fail when its output cannot be written.
+    [ "${0##*/}" != systemctl ] || echo "Created symlink" || exit 1
     [ "$bad" != start ] || { echo "the fake service does not start" >&2; exit 1; }
     [ -f "$SVC_STATE" ] || echo "$clock" >"$SVC_STATE" ;;
   is-active) [ "$pid" != 0 ] || exit 3 ;;
@@ -1749,6 +1754,12 @@ for manager in mac systemd; do
     run_gone "$name" "$keep_path" "$how" SVC_HOW=start SVC_FAILS="$KEEP_TMP/$name/lattice-agent"
     [ "$gone_rc" != 0 ] || keep_fail "$name" "a failed start is reported as an install"
     expect_old_files "$name"
+    [ "$(grep -c '^stopped' "$KEEP_TMP/$name/svc.calls")" = 2 ] || keep_fail "$name" "a stop did not go through"
+    # A service without a process is not taken for a running one.
+    old_install "$name-crash"
+    run_gone "$name-crash" "$keep_path" "$how" SVC_HOW=crash SVC_FAILS="$KEEP_TMP/$name-crash/lattice-agent"
+    [ "$gone_rc" != 0 ] || keep_fail "$name-crash" "a crash is reported as an install"
+    expect_old_files "$name-crash"
     [ -f "$KEEP_TMP/$name.svc" ] || keep_fail "$name" "the old service was not started"
     old_install "$name-good"
     run_gone "$name-good" "$keep_path" "$how"
@@ -1787,6 +1798,7 @@ for manager in mac systemd; do
   if run_keep "$name" "$NO_LINK_BIN:$keep_path" SVC_HOW=start SVC_FAILS="$KEEP_TMP/$name/lattice-agent"; then keep_fail "$name" "a failed start is reported as an install"; fi
   expect_old_files "$name"
   for was in lattice-agent lattice-agent.env "$unit"; do expect_mode "$name" "$was" "$(mode_of "$KEEP_TMP/$name.was/$was")"; done
+  grep -Fq "the previous install is back and running" "$KEEP_TMP/$name/install.log" || keep_fail "$name" "without hard links nothing was changed"
   # A new file that changes after it was checked ends the run before the swap.
   for file in lattice-agent lattice-agent.env; do
     name="spoiled-$manager-$file"
