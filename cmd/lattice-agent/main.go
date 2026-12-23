@@ -435,7 +435,11 @@ func main() {
 	}
 	cfg.Level = level
 	applyLevel(&cfg)
-	cfg.Freeze = newFreezeSwitch(os.Getenv("LATTICE_HOME"))
+	executable, err := os.Executable()
+	if err != nil {
+		log.Printf("warning: cannot find the running binary, so no %s file is looked for beside it: %v", freezeFileName, err)
+	}
+	cfg.Freeze = newFreezeSwitch(os.Getenv("LATTICE_HOME"), executable)
 	cfg.Debug = cfg.LocalDebug
 	cfg.DebugMaxLineBytes = defaultDebugMaxLineBytes
 	cfg.DebugMaxBatchLines = defaultDebugMaxBatchLines

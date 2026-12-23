@@ -32,7 +32,7 @@ func lift(t *testing.T, home string) {
 
 func TestFreezeSwitchFollowsTheFile(t *testing.T) {
 	home := t.TempDir()
-	sw := newFreezeSwitch(home)
+	sw := newFreezeSwitch(home, "")
 	if sw.frozen() {
 		t.Fatal("frozen without the file")
 	}
@@ -44,10 +44,20 @@ func TestFreezeSwitchFollowsTheFile(t *testing.T) {
 	if sw.frozen() {
 		t.Fatal("still frozen after the file went")
 	}
-	if got := newFreezeSwitch(" ").path; got != "/opt/lattice/freeze" {
-		t.Errorf("default path = %s", got)
+	for _, tc := range []struct {
+		home, executable string
+		want             []string
+	}{
+		{" ", "", []string{"/opt/lattice/freeze"}},
+		{"", "/opt/lattice/lattice-agent", []string{"/opt/lattice/freeze"}},
+		{"", "/opt/lattice/node-agent/lattice-agent", []string{"/opt/lattice/freeze", "/opt/lattice/node-agent/freeze"}},
+		{"/srv/agent", "/usr/local/bin/lattice-agent", []string{"/srv/agent/freeze", "/usr/local/bin/freeze"}},
+	} {
+		if got := newFreezeSwitch(tc.home, tc.executable).paths; !slices.Equal(got, tc.want) {
+			t.Errorf("paths for home %q and binary %q = %v, want %v", tc.home, tc.executable, got, tc.want)
+		}
 	}
-	if newFreezeSwitch(filepath.Join(home, "absent")).frozen() {
+	if newFreezeSwitch(filepath.Join(home, "absent"), "").frozen() {
 		t.Error("a missing home reads as frozen")
 	}
 }
@@ -60,7 +70,7 @@ func TestFreezeSwitchThatCannotLookIsFrozen(t *testing.T) {
 	if err := os.Mkdir(home, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	if !newFreezeSwitch(home).frozen() {
+	if !newFreezeSwitch(home, "").frozen() {
 		t.Error("an unreadable home reads as not frozen")
 	}
 }
@@ -69,7 +79,7 @@ func TestFreezeSwitchThatCannotLookIsFrozen(t *testing.T) {
 // batch runs stops the rest of the batch.
 func TestFreezeStopsTheRestOfABatch(t *testing.T) {
 	home := t.TempDir()
-	cfg := agentConfig{Server: "http://127.0.0.1:1", NodeID: "node-a", Freeze: newFreezeSwitch(home)}
+	cfg := agentConfig{Server: "http://127.0.0.1:1", NodeID: "node-a", Freeze: newFreezeSwitch(home, "")}
 	server := newPlaneStub(t)
 	cfg.Server = server.URL
 	var ran []string
@@ -125,6 +135,35 @@ func TestAgentProcessFrozenTakesNoOrdersUntilLifted(t *testing.T) {
 	})
 }
 
+// The file counts beside the running binary too, whatever LATTICE_HOME says.
+func TestAgentProcessLooksForTheFreezeBesideItsBinary(t *testing.T) {
+	server := newOfferingServer(t)
+	taskMark, _ := server.everyOrder(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "lattice-agent"), raw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	freeze(t, dir)
+	startAgentBinary(t, filepath.Join(dir, "lattice-agent"), server)
+	waitFor(t, "beats", func() bool { return len(server.received("/api/agent/metrics")) >= 8 })
+	if fileExists(taskMark) || slices.Contains(server.called(), "/api/agent/tasks") {
+		t.Fatal("the agent took a task")
+	}
+	if body := decodeBody(t, server.received("/api/agent/metrics")[0]); body["frozen"] != true {
+		t.Error("the heartbeat does not say frozen")
+	}
+	lift(t, dir)
+	waitFor(t, "the task", func() bool { return fileExists(taskMark) })
+}
+
 func TestAgentProcessFreezeClosesOpenTerminals(t *testing.T) {
 	for _, transport := range []string{terminalTransportPoll, terminalTransportStream} {
 		t.Run(transport, func(t *testing.T) {
@@ -176,7 +215,7 @@ func TestFreezeKillsTheTerminalProcessGroup(t *testing.T) {
 	}))
 	defer server.Close()
 	defer release()
-	cfg := agentConfig{Server: server.URL, NodeID: "node-a", Token: "token-a", TerminalTransport: terminalTransportPoll, Freeze: newFreezeSwitch(home)}
+	cfg := agentConfig{Server: server.URL, NodeID: "node-a", Token: "token-a", TerminalTransport: terminalTransportPoll, Freeze: newFreezeSwitch(home, "")}
 	m := newTerminalManager(cfg, nil)
 	m.startSession(t.Context(), model.TerminalSession{ID: "term-1", NodeID: "node-a", Shell: "/bin/sh", Cols: 80, Rows: 24})
 	waitFor(t, "the loop in the terminal", func() bool { return fileExists(mark) })
