@@ -204,63 +204,60 @@ func TestAnAnswerLastsOnePass(t *testing.T) {
 	}
 }
 
-// A server that listens over QUIC cannot be asked. Its one configuration file
-// says which lineage it was given, by the place of the file it names; that
-// file is not opened.
-func TestQUICServersAreLinkedThroughTheirConfiguration(t *testing.T) {
+// A server that listens over QUIC alone cannot be asked, and what its
+// configuration names is not taken for what it serves: a file there may be
+// for an outbound, or for another instance of the program.
+func TestAConfigurationIsNoLink(t *testing.T) {
 	h := newCertHost(t)
-	for _, name := range []string{"quic.example.net", "tcp.example.net", "web.example.net", "copy.example.net"} {
-		h.certbot(name, issue(t, issuedAt, name))
-	}
-	h.acme("xray.example.org_ecc", issue(t, issuedAt, "xray.example.org"))
-
+	h.certbot("quic.example.net", issue(t, issuedAt, "quic.example.net"))
 	h.listens(h.unit("hysteria-server.service", "/usr/local/bin/hysteria"), "udp", "*:443")
-	h.file("/etc/hysteria/config.yaml", "listen: :443\ntls:\n  cert: /etc/letsencrypt/live/quic.example.net/fullchain.pem\n  key: /etc/letsencrypt/live/quic.example.net/privkey.pem\nauth:\n  password: "+secretMarker+"\n")
-	h.file("/etc/hysteria/other.yaml", "tls:\n  cert: /etc/letsencrypt/live/web.example.net/fullchain.pem\n")
-	h.listens(h.unit("xray.service", "/usr/local/bin/xray"), "udp", "*:8443")
-	h.file("/usr/local/etc/xray/config.json", `{"inbounds":[{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile": "/root/.acme.sh/xray.example.org_ecc/fullchain.cer","keyFile":"/root/.acme.sh/xray.example.org_ecc/xray.example.org.key"},
- {"certificateFile": "/etc/xray/copy.pem"},{"certificateFile": "/etc/letsencrypt/live/quic.example.net-0001/fullchain.pem"}]}}}]}`)
-	h.file("/etc/xray/copy.pem", string(issue(t, issuedAt, "copy.example.net").pem))
-	// sing-box listens on TCP only here: it is asked, not read.
-	h.serve(h.unit("sing-box.service", "/usr/bin/sing-box"), silent)
-	h.file("/etc/sing-box/config.json", `{"inbounds":[{"tls":{"certificate_path":"/etc/letsencrypt/live/tcp.example.net/fullchain.pem"}}]}`)
-	// nginx is not read for certificates at all, running or not.
-	h.listens(h.unit("nginx.service", "/usr/sbin/nginx"), "udp", "*:443")
-	h.file("/etc/nginx/nginx.conf", "http { server { listen 443 quic; ssl_certificate /etc/letsencrypt/live/web.example.net/fullchain.pem; } }\n")
-
-	got := h.scan(scanTime)
-	for key, want := range map[string]string{
-		"certbot/quic.example.net":     "[systemd/hysteria-server.service config]",
-		"acme.sh/xray.example.org_ecc": "[systemd/xray.service config]",
-		"certbot/tcp.example.net":      "[]",
-		"certbot/web.example.net":      "[]",
-		"certbot/copy.example.net":     "[]",
-	} {
-		if links := fmt.Sprint(got[key].links); links != want {
-			t.Errorf("%s: %s, want %s", key, links, want)
-		}
+	h.file("/etc/hysteria/config.yaml", "listen: :443\ntls:\n  cert: /etc/letsencrypt/live/quic.example.net/fullchain.pem\n")
+	h.listens(h.unit("sing-box.service", "/usr/bin/sing-box"), "udp", "*:8443")
+	h.file("/etc/sing-box/config.json", `{"outbounds":[{"tls":{"certificate_path":"/etc/letsencrypt/live/quic.example.net/fullchain.pem"}}]}`)
+	if r := h.scan(scanTime)["certbot/quic.example.net"]; r.cert == nil || len(r.links) != 0 {
+		t.Errorf("%+v", r)
 	}
-	names, keys := h.openedNames()
-	if len(keys) != 0 {
-		t.Errorf("private keys were opened: %v", keys)
-	}
+	names, _ := h.openedNames()
 	for _, name := range names {
-		if !publicFileRe.MatchString(name) || strings.Contains(name, "fullchain") || name == "copy.pem" {
+		if !publicFileRe.MatchString(name) {
 			t.Errorf("%s was opened", name)
 		}
 	}
+}
 
-	// A configuration that cannot be read costs its links and nothing else.
-	h.pipe("/etc/hysteria/config.yaml")
-	done := make(chan map[string]lineageRow, 1)
-	go func() { done <- h.scan(scanTime.Add(10 * time.Minute)) }()
-	select {
-	case got = <-done:
-		if r := got["certbot/quic.example.net"]; r.cert == nil || len(r.links) != 0 || len(got["acme.sh/xray.example.org_ecc"].links) != 1 {
-			t.Errorf("with a pipe for a configuration: %+v", r)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the scan waits for somebody to write into a pipe")
+// Two services can hold one address without that showing as two sockets of
+// two programs: units of one program that share a port, or a socket one
+// passed on to the other. What answers there is not credited to either.
+func TestASocketOfTwoServicesIsNotAsked(t *testing.T) {
+	site := issue(t, issuedAt, "site.example.net")
+	for name, c := range map[string]struct {
+		users []string // of each socket at the address; %d is blue, green, a process of blue, and one nobody knows
+		link  bool
+	}{
+		"two units of one program share the port":       {[]string{`("nginx",pid=%[1]d,fd=6)`, `("nginx",pid=%[2]d,fd=6)`}, false},
+		"one socket that two units hold":                {[]string{`("nginx",pid=%[1]d,fd=6),("nginx",pid=%[2]d,fd=6)`}, false},
+		"a process nobody knows holds the socket too":   {[]string{`("nginx",pid=%[1]d,fd=6),("nginx",pid=%[4]d,fd=6)`}, false},
+		"a process nobody knows shares the port":        {[]string{`("nginx",pid=%[1]d,fd=6)`, `("nginx",pid=%[4]d,fd=6)`}, false},
+		"the workers of one unit share the port":        {[]string{`("nginx",pid=%[1]d,fd=6)`, `("nginx",pid=%[3]d,fd=6),("nginx",pid=%[1]d,fd=6)`}, true},
+		"systemd keeps the socket it started a unit on": {[]string{`("systemd",pid=1,fd=40),("nginx",pid=%[1]d,fd=3)`}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCertHost(t)
+			h.certbot("site.example.net", site)
+			h.start(fakeProcess{pid: 1, exe: "/usr/lib/systemd/systemd", cgroup: "/init.scope"})
+			blue, green, worker := h.unit("blue.service", "/usr/sbin/nginx"), h.unit("green.service", "/usr/sbin/nginx"), h.unit("blue.service", "/usr/sbin/nginx")
+			at := h.serveTLS(0, site)
+			for _, users := range c.users {
+				h.ss += "tcp LISTEN 0 511 0.0.0.0:" + at.port + " 0.0.0.0:* users:(" + fmt.Sprintf(users, blue, green, worker, 99999) + ")\n"
+			}
+			r := h.scan(scanTime)["certbot/site.example.net"]
+			if want := "[systemd/blue.service handshake " + at.port + " true]"; c.link && fmt.Sprint(r.links) != want {
+				t.Errorf("links %v, want %s", r.links, want)
+			}
+			if n, _ := at.count(); !c.link && (n != 0 || len(r.links) != 0) {
+				t.Errorf("%d connections, links %v", n, r.links)
+			}
+		})
 	}
 }
 
@@ -311,5 +308,24 @@ func TestTargets(t *testing.T) {
 	// Thirteen targets and a lineage at one address, and eight handshakes.
 	if n, peak := web.count(); n != maxAsks || peak != 1 {
 		t.Errorf("%d connections to one address in one pass, %d at a time", n, peak)
+	}
+}
+
+// An IPv4 address written as an IPv6 one is the same address, with the same
+// allowance, in a target and in what ss prints for a socket.
+func TestAnAddressWrittenTwoWaysIsAskedOnce(t *testing.T) {
+	h := newCertHost(t)
+	h.certbot("site.example.net", issue(t, issuedAt, "site.example.net"))
+	web := h.serveTLS(0, issue(t, issuedAt, "default.invalid"))
+	pid := h.unit("nginx.service", "/usr/sbin/nginx")
+	h.ss += fmt.Sprintf("tcp LISTEN 0 511 [::ffff:127.0.0.1]:%s *:* users:((\"nginx\",pid=%d,fd=6))\n", web.port, pid)
+	var targets []string
+	for i := range 6 {
+		targets = append(targets, fmt.Sprintf("127.0.0.1:%s@a%d.example.net,[::ffff:127.0.0.1]:%s@b%d.example.net", web.port, i, web.port, i))
+	}
+	h.certs.Targets = ParseCertTargets(strings.Join(targets, ","))
+	h.scan(scanTime)
+	if n, peak := web.count(); n != maxAsks || peak != 1 {
+		t.Errorf("%d connections to one address in one pass, %d at a time; asked %v", n, peak, h.asks())
 	}
 }

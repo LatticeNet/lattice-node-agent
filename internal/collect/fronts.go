@@ -427,7 +427,11 @@ func sanitizeEntitySegment(s string) string {
 	return b.String()
 }
 
+// truncateString makes s valid UTF-8 and cuts it to max bytes, in that
+// order: JSON writes a byte that is no UTF-8 as a character of three bytes,
+// so a text that is cut first arrives longer than it was cut to.
 func truncateString(s string, max int) string {
+	s = strings.ToValidUTF8(s, "_")
 	if max <= 0 || len(s) <= max {
 		return s
 	}

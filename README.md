@@ -51,16 +51,16 @@ were seen to use it. Every ten minutes it reads the files; every six hours, or
 when a lineage or a listener changed, it asks each local TCP listener for the
 certificate it presents: one connection at a time per listener, at most eight
 names per address and two seconds each, at most 64 listeners and 20 seconds in
-all, never an address the host does not have, never sshd and never a socket
-that systemd holds for a service. A listener is linked to a lineage when it
-presents the lineage's file, or an earlier issue of it by the same issuer. A
-hysteria, sing-box or xray unit that listens on UDP cannot be asked; it is
-linked when its configuration names a file in the lineage's directory, and that
-file is not opened. The collector reports the uses it saw and says nothing
-about who does not use a certificate. Of a manager's directory it opens one
-public file per lineage, under the exact name the manager gives it and only
-when that is a regular file. A certbot lineage without its renewal file is
-reported as not renewed. No configuration line, path or address leaves the node.
+all, never an address the host does not have, never sshd, never a socket that
+systemd holds for a service and never an address that two services hold. A
+listener is linked to a lineage when it presents the lineage's file, or an
+earlier issue of that one lineage by the same issuer. No configuration is read
+for certificates, so a use over QUIC alone is not seen. The collector reports
+the uses a handshake showed and says nothing about who does not use a
+certificate. Of a manager's directory it opens one public file per lineage,
+under the exact name the manager gives it and only when that is a regular file.
+A certbot lineage without its renewal file is reported as not renewed. No
+configuration line, path or address leaves the node.
 `LATTICE_CERT_TARGETS` (`host:port@sni`, comma-separated) adds endpoints whose
 certificate no manager on the node keeps. The collector needs root to read the
 managers' directories; without it the collector reports an error and no list.

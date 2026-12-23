@@ -558,6 +558,44 @@ func TestAStoppedForwarderKeepsItsLinks(t *testing.T) {
 	}
 }
 
+// JSON writes a byte that is no UTF-8 as a character of three bytes, so a
+// text that is cut first and made valid afterwards grows past the limit it
+// was cut to, and the server refuses the batch with every service in it.
+func TestATextIsMadeValidBeforeItIsCut(t *testing.T) {
+	for text, want := range map[string]string{
+		strings.Repeat("\xff", 300):                           "_",
+		strings.Repeat("a", 200) + strings.Repeat("\xff", 90): strings.Repeat("a", 200) + "_",
+		strings.Repeat("a\xff", 200):                          strings.Repeat("a_", 128),
+		strings.Repeat("账", 100) + "\xe8\xb4":                 strings.Repeat("账", 85),
+	} {
+		raw, _ := json.Marshal(truncateString(text, 256))
+		var got string
+		if err := json.Unmarshal(raw, &got); err != nil || got != want {
+			t.Errorf("%d bytes arrive of a text cut to 256, want %d (%v)", len(got), len(want), err)
+		}
+	}
+
+	odd := strings.Repeat("a", 200) + strings.Repeat("\xff", 90)
+	h := newHost(t, fakeProcess{pid: 11, exe: "/usr/local/bin/xray", cgroup: "/system.slice/xray.service"},
+		fakeProcess{pid: 12, exe: "/opt/app", cgroup: "/system.slice/" + odd + ".service"})
+	h.ss = "tcp LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:* users:((\"xray\",pid=11,fd=3))\n"
+	h.files["/etc/nginx/sites-enabled/default"] = "server {\n listen " + odd + ":443 ssl;\n server_name " + odd + ";\n location / { proxy_pass http://127.0.0.1:18080; }\n}\n"
+	h.list = "xray.service loaded active running x\nnginx.service loaded failed failed x\n" + odd + ".service loaded active running x\n"
+	h.show = shown("xray.service", "active", "running", "/etc/systemd/system/xray.service") +
+		shown("nginx.service", "failed", "failed", "/usr/lib/systemd/system/nginx.service", "UnitFileState=enabled") +
+		shown(odd+".service", "active", "running", "/etc/systemd/system/odd.service")
+	h.docker = `[{"Id":"` + strings.Repeat("01", 32) + `","Names":["/` + odd + `"],"Image":"` + odd + `","State":"running","Status":"Up","Labels":{"org.latticenet.service.owner":"` + odd + `"}}]`
+	h.start(fakeProcess{pid: 9, exe: "/usr/bin/dockerd", cgroup: "/system.slice/docker.service"})
+	units, containers, unitsErr, err := h.scan(scanTime) // which checks both batches the way the server does
+	if unitsErr != nil || err != nil {
+		t.Fatal(unitsErr, err)
+	}
+	links := units["service:node-1/systemd/nginx.service"].links
+	if len(links) != 1 || len(links[0].Attrs["server_name"]) < 200 || len(links[0].Attrs["listen"]) < 200 || len(units) != 3 || len(containers) != 1 {
+		t.Errorf("links %+v, %d units, %d containers", links, len(units), len(containers))
+	}
+}
+
 func hashOf(t *testing.T, h *host, at time.Time) string {
 	t.Helper()
 	h.sync()
@@ -931,10 +969,9 @@ func TestOneExitIsNotReadAsTwo(t *testing.T) {
 	}
 }
 
-// Whatever the age and whenever the agent first sees it, also right after a
-// restart: the time is never before the exit, so nothing is listed for
-// clean-up early.
-func TestAnExitIsNeverDatedBeforeItHappened(t *testing.T) {
+// Whatever the age, a container the agent sees for the first time, as right
+// after its own restart, is not dated before its exit.
+func TestAnExitSeenForTheFirstTimeIsNotDatedBeforeItHappened(t *testing.T) {
 	for _, late := range []time.Duration{0, 9 * time.Second} {
 		list, scan := exitHost(t)
 		var exits []exit

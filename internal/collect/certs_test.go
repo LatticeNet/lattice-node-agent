@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -25,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -74,15 +77,20 @@ func issue(t *testing.T, notBefore time.Time, names ...string) *issued {
 // issueBy makes a certificate signed by ca, or by itself when ca is nil.
 func issueBy(t *testing.T, ca *authority, notBefore time.Time, subject string, names ...string) *issued {
 	t.Helper()
+	return mint(t, ca, &x509.Certificate{
+		Subject: pkix.Name{CommonName: subject}, DNSNames: names, NotBefore: notBefore, NotAfter: notBefore.Add(90 * 24 * time.Hour),
+	})
+}
+
+// mint signs tmpl with ca, or with its own key when ca is nil.
+func mint(t *testing.T, ca *authority, tmpl *x509.Certificate) *issued {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	serial++
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(serial + 1), Subject: pkix.Name{CommonName: subject},
-		DNSNames: names, NotBefore: notBefore, NotAfter: notBefore.Add(90 * 24 * time.Hour),
-	}
+	tmpl.SerialNumber = big.NewInt(serial + 1)
 	parent, signer := tmpl, key
 	if ca != nil {
 		parent, signer = ca.cert, ca.key
@@ -95,13 +103,53 @@ func issueBy(t *testing.T, ca *authority, notBefore time.Time, subject string, n
 	if err != nil {
 		t.Fatal(err)
 	}
+	c := &issued{key: append([]byte(secretMarker+"\n"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)}
+	c.tls.PrivateKey = key
+	return c.of(der)
+}
+
+// of makes c the certificate with these bytes.
+func (c *issued) of(der []byte) *issued {
 	sum := sha256.Sum256(der)
-	return &issued{
-		pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		key: append([]byte(secretMarker+"\n"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...),
-		tls: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
-		sha: hex.EncodeToString(sum[:]),
+	c.pem = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	c.tls.Certificate = [][]byte{der}
+	c.sha = hex.EncodeToString(sum[:])
+	return c
+}
+
+// endingInYear10000 makes a certificate that ends in the last second of the
+// year 9999, written in a time zone an hour behind UTC. A certificate may
+// say that, and JSON has no way to write the moment.
+func endingInYear10000(t *testing.T, name string) *issued {
+	t.Helper()
+	c := mint(t, authorityOf(t, "Test Encrypt", "T1"), &x509.Certificate{
+		Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, NotBefore: issuedAt, NotAfter: time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+	})
+	der := c.tls.Certificate[0]
+	// The signature is wrong afterwards, which nobody here checks. The
+	// three lengths around the date grow by the four bytes of the zone.
+	at := bytes.Index(der, []byte("\x18\x0f99991231235959Z"))
+	if at < 17 || der[at-17] != 0x30 || der[1] != 0x82 {
+		t.Fatalf("the certificate is not laid out as expected: % x", der[:min(len(der), 80)])
 	}
+	der = slices.Concat(der[:at], []byte("\x18\x1399991231235959-0100"), der[at+17:])
+	for _, length := range []int{1, 5, at - 16} { // of the certificate, of what is signed, of the two dates
+		switch {
+		case der[length] == 0x82:
+			binary.BigEndian.PutUint16(der[length+1:], binary.BigEndian.Uint16(der[length+1:])+4)
+		case der[length] == 0x81 && der[length+1] < 252:
+			der[length+1] += 4
+		case der[length] < 124:
+			der[length] += 4
+		default:
+			t.Fatalf("the length at %d does not take four more: % x", length, der[:min(len(der), 80)])
+		}
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil || leaf.NotAfter.UTC().Year() != 10000 {
+		t.Fatalf("the certificate does not parse as one that ends in the year 10000: %v", err)
+	}
+	return c.of(der)
 }
 
 // certHost is a host with certificate stores, configuration files and real
@@ -467,8 +515,8 @@ func (h *certHost) asks() []string {
 var (
 	issuedAt = scanTime.Add(-20 * 24 * time.Hour)
 	// publicFileRe is what may be opened at all: one public file per
-	// lineage, root's crontab, and the configuration of a QUIC server.
-	publicFileRe = regexp.MustCompile(`^(cert[0-9]+\.pem|.+\.cer|.+\.crt|root|crontab|config\.(yaml|json))$`)
+	// lineage, and the crontabs.
+	publicFileRe = regexp.MustCompile(`^(cert[0-9]+\.pem|.+\.cer|.+\.crt|root|crontab)$`)
 )
 
 // The fleet in one host: certbot with its timer, acme.sh with its cron line
@@ -591,6 +639,95 @@ func TestAnEarlierIssueStillServedIsNotCurrent(t *testing.T) {
 	got := h.scan(scanTime.Add(10 * time.Minute))["certbot/site.example.net"]
 	if fmt.Sprint(got.links) != "["+link+"false]" || got.cert.SHA256 != renewed.sha {
 		t.Errorf("after the renewal: %+v", got)
+	}
+}
+
+// Two lineages hold one name, as certbot leaves them when a request is made a
+// second time with other names, and a service still presents a certificate
+// from before both were renewed. It may be an earlier issue of either.
+func TestAnEarlierIssueOfTwoLineagesIsALinkToNeither(t *testing.T) {
+	h := newCertHost(t)
+	old := issue(t, issuedAt.Add(-80*24*time.Hour), "site.example.net")
+	h.certbot("site.example.net", issue(t, issuedAt, "site.example.net"))
+	h.certbot("site.example.net-0001", issue(t, issuedAt.Add(time.Hour), "site.example.net", "www.example.net"))
+	h.certbot("api.example.net", issue(t, issuedAt, "api.example.net"))
+	nginx := h.serveTLS(h.unit("nginx.service", "/usr/sbin/nginx"), old, issue(t, issuedAt.Add(-80*24*time.Hour), "api.example.net"))
+	got := h.scan(scanTime)
+	for _, key := range []string{"certbot/site.example.net", "certbot/site.example.net-0001"} {
+		if r := got[key]; len(r.links) != 0 {
+			t.Errorf("%s: %v", key, r.links)
+		}
+	}
+	if r := got["certbot/api.example.net"]; fmt.Sprint(r.links) != "[systemd/nginx.service handshake "+nginx.port+" false]" {
+		t.Errorf("the earlier issue of one lineage: %v", r.links)
+	}
+}
+
+// A certificate somebody signed with its own key is never an earlier issue,
+// whatever it says about who issued it.
+func TestASelfSignedCertificateIsNoEarlierIssue(t *testing.T) {
+	h := newCertHost(t)
+	ca := authorityOf(t, "Test Encrypt", "T1")
+	h.certbot("hub.example.net", issue(t, issuedAt, "hub.example.net"))
+	hub := h.serveTLS(h.unit("transit-hub.service", "/opt/hub"), mint(t, nil, &x509.Certificate{
+		Subject: ca.cert.Subject, DNSNames: []string{"hub.example.net"}, NotBefore: issuedAt.Add(-time.Hour), NotAfter: issuedAt.Add(24 * time.Hour),
+	}))
+	if r := h.scan(scanTime)["certbot/hub.example.net"]; len(r.links) != 0 {
+		t.Errorf("links %v", r.links)
+	}
+	if n, _ := hub.count(); n != 1 {
+		t.Errorf("%d connections", n)
+	}
+}
+
+// Between a renewal and the next pass the answers are those given before the
+// renewal. They still show a use. They do not show whether the service has
+// picked the new file up.
+func TestAnAnswerFromBeforeARenewalDoesNotSayCurrent(t *testing.T) {
+	h := newCertHost(t)
+	old := issue(t, issuedAt, "site.example.net")
+	h.certbot("site.example.net", old)
+	var reloaded atomic.Pointer[issued]
+	reloaded.Store(old)
+	nginx := h.serve(h.unit("nginx.service", "/usr/sbin/nginx"), func(conn net.Conn) { presenting(reloaded.Load())(conn) })
+	link := "systemd/nginx.service handshake " + nginx.port
+	links := func(after time.Duration) string {
+		t.Helper()
+		return fmt.Sprint(h.scan(scanTime.Add(after))["certbot/site.example.net"].links)
+	}
+	if got := links(0); got != "["+link+" true]" {
+		t.Fatal(got)
+	}
+	// certbot renews and its hook reloads nginx, five minutes after a pass.
+	renewed := issue(t, scanTime, "site.example.net")
+	h.certbot("site.example.net", renewed)
+	reloaded.Store(renewed)
+	if got := links(5 * time.Minute); got != "["+link+"]" {
+		t.Errorf("before the next pass: %s", got)
+	}
+	if got := links(10 * time.Minute); got != "["+link+" true]" {
+		t.Errorf("after the next pass: %s", got)
+	}
+}
+
+// A certificate may carry a date that JSON cannot. That costs the certificate
+// its facts and nobody else anything.
+func TestADateThatCannotBeWrittenCostsOneCertificate(t *testing.T) {
+	h := newCertHost(t)
+	far := endingInYear10000(t, "far.example.net")
+	h.certbot("far.example.net", far)
+	h.certbot("site.example.net", issue(t, issuedAt, "site.example.net"))
+	at := h.serveTLS(0, endingInYear10000(t, "notes.example.com"))
+	h.serveTLS(h.unit("nginx.service", "/usr/sbin/nginx"), far)
+	h.certs.Targets = ParseCertTargets("127.0.0.1:" + at.port + "@notes.example.com")
+	got := h.scan(scanTime)
+	if len(got) != 3 || got["certbot/site.example.net"].cert == nil {
+		t.Fatalf("got %v", got)
+	}
+	for _, key := range []string{"certbot/far.example.net", "target/notes.example.com"} {
+		if r, listed := got[key]; !listed || r.cert != nil || len(r.links) != 0 {
+			t.Errorf("%s: listed %v, %+v", key, listed, r)
+		}
 	}
 }
 
@@ -796,6 +933,43 @@ func TestLimits(t *testing.T) {
 		for i := range maxLineages - 2 {
 			if r, ok := got[fmt.Sprintf("caddy/h%d.example.net", i)]; !ok || r.cert == nil {
 				t.Fatalf("lineage %d is among the first to expire: listed %v, certificate %v", i, ok, r.cert)
+			}
+		}
+	})
+
+	// The server reads a list of maxLineages as cut and anything shorter as
+	// whole, so a cut list is never shorter.
+	t.Run("a target that presents a lineage takes no place", func(t *testing.T) {
+		h := newCertHost(t)
+		var all []*issued
+		for i := range maxLineages + 1 {
+			c := issue(t, issuedAt.Add(time.Duration(i)*time.Hour), fmt.Sprintf("h%d.example.net", i))
+			h.file(fmt.Sprintf("%s/local/h%d.example.net/h%d.example.net.crt", caddyStoreDir, i, i), string(c.pem))
+			all = append(all, c)
+		}
+		at := func(c *issued, name string) string { return "127.0.0.1:" + h.serveTLS(0, c).port + "@" + name }
+		notes := at(issue(t, issuedAt, "notes.example.com"), "notes.example.com")
+		for name, c := range map[string]struct {
+			targets []string
+			want    []string // listed, and the next lineage is not
+		}{
+			"a lineage in the list":                    {[]string{at(all[0], "alias.example.net")}, []string{"caddy/h99.example.net"}},
+			"twice the same lineage":                   {[]string{at(all[0], "alias.example.net"), at(all[0], "second.example.net")}, []string{"caddy/h99.example.net"}},
+			"beside a certificate of its own":          {[]string{at(all[0], "alias.example.net"), notes}, []string{"target/notes.example.com", "caddy/h98.example.net"}},
+			"the lineage another target made room for": {[]string{at(all[0], "alias.example.net"), at(all[98], "second.example.net")}, []string{"caddy/h99.example.net"}},
+			"a lineage that is cut":                    {[]string{at(all[maxLineages], "alias.example.net")}, []string{"target/alias.example.net", "caddy/h98.example.net"}},
+			"a lineage the targets leave no room for":  {[]string{at(all[99], "alias.example.net"), notes}, []string{"target/alias.example.net", "target/notes.example.com", "caddy/h97.example.net"}},
+			"targets that do not answer":               {[]string{notes, "127.0.0.1:1@gone.example.com", "127.0.0.1:2@gone.example.org"}, []string{"target/notes.example.com", "caddy/h96.example.net"}},
+		} {
+			h.certs = &CertCollector{Roster: h.roster, Root: h.root, Wait: true, interfaceAddrs: h.certs.interfaceAddrs, Targets: ParseCertTargets(strings.Join(c.targets, ","))}
+			got := h.scan(scanTime)
+			if len(got) != maxLineages {
+				t.Errorf("%s: %d entities", name, len(got))
+			}
+			for _, key := range c.want {
+				if _, listed := got[key]; !listed {
+					t.Errorf("%s: %s is not listed", name, key)
+				}
 			}
 		}
 	})
@@ -1051,9 +1225,6 @@ func TestAScanNeedsLittleMemory(t *testing.T) {
 	for port := 25000; port < 26000; port++ {
 		h.listens(pool, "tcp", "127.0.0.1:"+strconv.Itoa(port))
 	}
-	h.listens(pool, "udp", "*:443")
-	h.file("/etc/sing-box/config.json", `{"inbounds":[`+strings.Repeat(`{"type":"socks","listen":"127.0.0.1","users":[{"username":"u","password":"p"}]},`, 5000)+
-		`{"type":"hysteria2","tls":{"certificate_path":"/etc/letsencrypt/live/h19.example.net/fullchain.pem"}}]}`)
 	h.certs.handshake = nil // the recorder of this test keeps every call
 
 	// The first scan pays for what the agent has loaded anyway, the TLS stack.
@@ -1092,11 +1263,11 @@ func TestAScanNeedsLittleMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := lineageRows(t, batch)
-	if len(got) != 20 || len(got["certbot/h00.example.net"].links) != 12 || fmt.Sprint(got["certbot/h19.example.net"].links) != "[systemd/sing-box.service config]" {
-		t.Fatalf("%d lineages; %d links by handshake; by configuration %v", len(got), len(got["certbot/h00.example.net"].links), got["certbot/h19.example.net"].links)
+	if len(got) != 20 || len(got["certbot/h00.example.net"].links) != 12 {
+		t.Fatalf("%d lineages; %d links", len(got), len(got["certbot/h00.example.net"].links))
 	}
 	t.Logf("peak live heap grew by %d KiB, test servers included", grew>>10)
 	if grew > 2<<20 {
-		t.Errorf("a scan with 20 lineages, 12 TLS listeners and 400 KB of configuration held %d KiB", grew>>10)
+		t.Errorf("a scan with 20 lineages and 12 TLS listeners held %d KiB", grew>>10)
 	}
 }

@@ -2,6 +2,7 @@ package collect
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"crypto/x509"
@@ -57,11 +58,19 @@ type certLeaf struct {
 	SHA256    string    `json:"sha256"`
 	Truncated bool      `json:"truncated,omitempty"` // dns_names is cut
 
-	names  []string // every name, sorted, for comparing two certificates
-	issuer string   // who signed it, for telling an earlier issue from a stranger
+	names      []string // every name, sorted, for comparing two certificates
+	issuer     string   // who signed it, for telling an earlier issue from a stranger
+	selfSigned bool     // it names itself as its issuer
 }
 
+// newCertLeaf returns nil for a certificate with a date outside the years
+// JSON can write, which a certificate may carry and no fact can.
 func newCertLeaf(c *x509.Certificate) *certLeaf {
+	for _, date := range []time.Time{c.NotBefore.UTC(), c.NotAfter.UTC()} {
+		if date.Year() < 0 || date.Year() > 9999 {
+			return nil
+		}
+	}
 	sum := sha256.Sum256(c.Raw)
 	l := &certLeaf{
 		SubjectCN: fitJSON(strings.ToValidUTF8(c.Subject.CommonName, "_"), 256),
@@ -72,7 +81,8 @@ func newCertLeaf(c *x509.Certificate) *certLeaf {
 		SHA256:    hex.EncodeToString(sum[:]),
 		// A CA signs with several intermediates in turn, so the organisation
 		// is the issuer where there is one.
-		issuer: cmp.Or(strings.Join(c.Issuer.Organization, "\n"), c.Issuer.String()),
+		issuer:     cmp.Or(strings.Join(c.Issuer.Organization, "\n"), c.Issuer.String()),
+		selfSigned: bytes.Equal(c.RawSubject, c.RawIssuer),
 	}
 	for _, n := range c.DNSNames {
 		l.names = append(l.names, strings.ToLower(strings.ToValidUTF8(n, "_")))
@@ -108,15 +118,16 @@ func fitJSON(s string, limit int) string {
 }
 
 // version says whether other, a certificate some service presents, is this
-// lineage's file (current) or an earlier issue of it: from the same issuer,
-// for one of its names, and older than the file. Anything else that carries
-// the name, a self-signed certificate or one of another CA, is not this
-// lineage's, and neither is the file of another lineage.
+// lineage's file (current) or may be an earlier issue of it: from the same
+// issuer, for one of its names, and older than the file. Anything else that
+// carries the name is not this lineage's: a certificate of another CA, one
+// that is self-signed whatever issuer it names, and the file of another
+// lineage.
 func (l *certLeaf) version(other *certLeaf, files map[string]bool) (is, current bool) {
 	switch {
 	case other.SHA256 == l.SHA256:
 		return true, true
-	case files[other.SHA256] || other.issuer != l.issuer || !other.NotBefore.Before(l.NotBefore):
+	case files[other.SHA256] || other.selfSigned || other.issuer != l.issuer || !other.NotBefore.Before(l.NotBefore):
 		return false, false
 	}
 	return slices.ContainsFunc(l.names, func(n string) bool {
@@ -144,7 +155,7 @@ func (l *certLeaf) askNames() []string {
 type lineage struct {
 	manager string // certbot, acme.sh, caddy or target
 	name    string
-	dirs    []string  // where the manager keeps it; a configuration that names a file there uses it
+	shown   string    // what a target is called where its name carries a digest
 	leaf    *certLeaf // nil when the public file could not be read as a certificate
 	renewal certRenewal
 	// orphan is a certbot lineage without its renewal file: certbot does not
@@ -175,7 +186,11 @@ func (f *hostFiles) leaf(path string) (*certLeaf, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %v: %w", path, err, errUnfit)
 	}
-	return newCertLeaf(cert), nil
+	leaf := newCertLeaf(cert)
+	if leaf == nil {
+		return nil, fmt.Errorf("read %s: a date no fact can carry: %w", path, errUnfit)
+	}
+	return leaf, nil
 }
 
 // subdirs lists the directories of a store. A store that is not there holds
@@ -226,7 +241,7 @@ func readLineages(f *hostFiles) ([]lineage, error) {
 	for _, name := range names {
 		archive := filepath.Join(filepath.Dir(certbotLiveDir), "archive", name)
 		_, err := os.Lstat(filepath.Join(f.root, certbotRenewalDir, name+".conf"))
-		add(lineage{manager: "certbot", name: name, dirs: []string{filepath.Join(certbotLiveDir, name), archive}, orphan: errors.Is(err, fs.ErrNotExist)},
+		add(lineage{manager: "certbot", name: name, orphan: errors.Is(err, fs.ErrNotExist)},
 			filepath.Join(certbotLiveDir, name, "cert.pem"), archive, certbotIssueRe, false)
 	}
 
@@ -235,7 +250,7 @@ func readLineages(f *hostFiles) ([]lineage, error) {
 	}
 	for _, name := range names {
 		dir := filepath.Join(acmeHomeDir, name)
-		add(lineage{manager: "acme.sh", name: name, dirs: []string{dir}}, filepath.Join(dir, strings.TrimSuffix(name, "_ecc")+".cer"), dir, nil, true)
+		add(lineage{manager: "acme.sh", name: name}, filepath.Join(dir, strings.TrimSuffix(name, "_ecc")+".cer"), dir, nil, true)
 	}
 
 	issuers, err := f.subdirs(caddyStoreDir)
@@ -249,7 +264,7 @@ func readLineages(f *hostFiles) ([]lineage, error) {
 		}
 		for _, name := range names {
 			dir, before := filepath.Join(caddyStoreDir, issuer, name), len(out)
-			add(lineage{manager: "caddy", name: name, dirs: []string{dir}}, filepath.Join(dir, name+".crt"), dir, nil, true)
+			add(lineage{manager: "caddy", name: name}, filepath.Join(dir, name+".crt"), dir, nil, true)
 			if len(out) == before {
 				continue
 			}

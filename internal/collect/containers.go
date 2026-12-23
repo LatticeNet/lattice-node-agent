@@ -257,18 +257,20 @@ func exitAge(status string) (age, unit time.Duration, ok bool) {
 	return time.Duration(n) * exitUnits[m[4]], exitUnits[m[4]], true
 }
 
-// exitedSince gives, for each exited container, the latest moment it can have
-// gone down. Docker's list has no exit time, only a text that says how long
-// ago, in units that grow with the age, and inspect is not asked because it
-// returns the environment. The time is never before the real exit, so nothing
-// that counts days from it starts early.
+// exitedSince says, for each exited container, about when it went down.
+// Docker's list has no exit time, only a text that says how long ago, in
+// units that grow with the age, and inspect is not asked because it returns
+// the environment. The time is right to one unit of that text or one scan
+// interval, whichever is larger, and no better: a container that ran again
+// and exited again between two scans may keep the time of its exit before.
+// The one reader compares the time with seven days.
 //
 // A time derived from "3 weeks ago" moves forward with every scan for a week
 // and then jumps back, which would change the batch each time. So the first
 // one is kept for as long as the container stays down, and replaced only when
 // the text can no longer mean the same exit. After a restart of the agent the
 // time is derived again, and can then be earlier than before by up to one
-// unit of the text, though still not before the real exit.
+// unit of the text.
 func (r *Roster) exitedSince(list []DockerContainerSummary, at time.Time) map[string]time.Time {
 	out := map[string]time.Time{}
 	for _, c := range list {
@@ -277,9 +279,10 @@ func (r *Roster) exitedSince(list []DockerContainerSummary, at time.Time) map[st
 		}
 		latest, known := r.exited[c.ID]
 		if age, unit, ok := exitAge(c.Status); ok {
-			// The real age is the shown one or more, except that Docker
-			// wrote the text up to a cycle's ten seconds after at, and from
-			// an hour on rounds to the nearest hour before it counts.
+			// The latest the exit can have been: the real age is the shown
+			// one or more, except that Docker wrote the text up to a cycle's
+			// ten seconds after at, and from an hour on rounds to the
+			// nearest hour before it counts.
 			bound := at.Add(-age + 10*time.Second)
 			if unit >= time.Hour {
 				bound = bound.Add(30 * time.Minute)

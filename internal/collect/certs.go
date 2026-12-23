@@ -100,7 +100,7 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 	})
 	targets = slices.Compact(targets)
 	targets = targets[:min(len(targets), maxLineages)]
-	lineages = keepLineages(lineages, at, maxLineages-len(targets))
+	lineages = keepLineages(lineages, at, maxLineages)
 	out := model.FactBatch{
 		NodeID: nodeID, Collector: c.Name(), Schema: model.GraphSchemaV1,
 		ObservedAt: at.UTC(), TTLSec: int(certTTL.Seconds()),
@@ -117,7 +117,7 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 
 	// The plan: the operator's targets first, then the names of the lineages
 	// in turn, the most urgent first, for every listener.
-	plan := passPlan{asks: map[string][]string{}, owners: map[string]string{}}
+	plan := passPlan{asks: map[string][]string{}, owners: map[string]string{}, files: map[string]bool{}}
 	key := sha256.New()
 	for _, t := range targets {
 		plan.ask(targetAddress(t), t.ServerName)
@@ -127,6 +127,7 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 	for _, l := range lineages {
 		if l.leaf != nil {
 			names = append(names, l.leaf.askNames())
+			plan.files[l.leaf.SHA256] = true
 			fmt.Fprintf(key, "lineage %s %s %s\n", l.manager, l.name, l.leaf.SHA256)
 		}
 	}
@@ -149,8 +150,24 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 		pass = c.look(ctx, plan, at)
 	}
 
+	// The targets come first and the lineages fill what is left of the list.
+	// A target that presents a lineage in the list is that lineage and takes
+	// no place, which leaves room for one more lineage, which another target
+	// may present. So a list that was cut is always full.
+	kept := min(len(lineages), maxLineages-len(targets))
+	var others []lineage
+	for {
+		others = targetLineages(targets, pass, lineages[:kept])
+		room := min(len(lineages), maxLineages-len(others))
+		if room <= kept {
+			break
+		}
+		kept = room
+	}
+	lineages = lineages[:kept]
+
 	seen := map[string]bool{}
-	add := func(l lineage, name string) string {
+	add := func(l lineage) string {
 		id := l.id(nodeID)
 		if seen[id] {
 			return id
@@ -164,7 +181,7 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 				labels["issuer"] = l.leaf.IssuerCN
 			}
 		}
-		out.Entities = append(out.Entities, model.GraphEntity{ID: id, Kind: "cert", Name: fitJSON(strings.ToValidUTF8(name, "_"), 192), Labels: labels})
+		out.Entities = append(out.Entities, model.GraphEntity{ID: id, Kind: "cert", Name: fitJSON(cmp.Or(l.shown, l.name), 192), Labels: labels})
 		for i, v := range values {
 			raw, merr := json.Marshal(v)
 			err = cmp.Or(err, merr)
@@ -173,31 +190,17 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 		return id
 	}
 	ids := make([]string, len(lineages))
-	known := map[string]bool{} // the certificate files of this host
 	for i, l := range lineages {
-		ids[i] = add(l, l.name)
-		if l.leaf != nil {
-			known[l.leaf.SHA256] = true
-		}
+		ids[i] = add(l)
 	}
-	for _, t := range targets {
-		// The address of an endpoint stays on the node, like every other
-		// address. A digest of it tells two endpoints with one name apart.
-		sum := sha256.Sum256([]byte(t.Address))
-		name := cmp.Or(t.ServerName, "endpoint")
-		l := lineage{manager: "target", name: name + "-" + hex.EncodeToString(sum[:5]), renewal: certRenewal{Manager: "target"}}
-		if pass != nil {
-			l.leaf = pass.leaves[targetAddress(t)][t.ServerName]
-		}
-		if l.leaf == nil || !known[l.leaf.SHA256] { // else a lineage of this host, reported above
-			add(l, cmp.Or(t.ServerName, l.name))
-		}
+	for _, l := range others {
+		add(l)
 	}
 	if err != nil {
 		return model.FactBatch{}, fmt.Errorf("encode the certificates: %w", err)
 	}
 
-	served := mergeConsumers(append(handshakeConsumers(pass, listeners, lineages), configConsumers(files, nodeID, view, lineages)...))
+	served := mergeConsumers(handshakeConsumers(pass, listeners, lineages))
 	for i, s := range served[:min(len(served), maxLinks)] {
 		// One service may serve one certificate on several ports; the server
 		// tells such links apart by their number.
@@ -206,11 +209,38 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 	return out, nil
 }
 
+// targetLineages lists the targets as certificates of their own, without
+// those that present the file of one of the lineages.
+func targetLineages(targets []CertTarget, pass *consumerPass, lineages []lineage) []lineage {
+	files := map[string]bool{}
+	for _, l := range lineages {
+		if l.leaf != nil {
+			files[l.leaf.SHA256] = true
+		}
+	}
+	var out []lineage
+	for _, t := range targets {
+		// The address of an endpoint stays on the node, like every other
+		// address. A digest of it tells two endpoints with one name apart.
+		sum := sha256.Sum256([]byte(t.Address))
+		name := cmp.Or(t.ServerName, "endpoint") + "-" + hex.EncodeToString(sum[:5])
+		l := lineage{manager: "target", name: name, shown: cmp.Or(t.ServerName, name), renewal: certRenewal{Manager: "target"}}
+		if pass != nil {
+			l.leaf = pass.leaves[targetAddress(t)][t.ServerName]
+		}
+		if l.leaf == nil || !files[l.leaf.SHA256] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // targetAddress writes a target's address the way a listener's is written,
-// so that a target at a listener shares its allowance of handshakes.
+// so that a target at a listener shares its allowance of handshakes. An IPv4
+// address written as an IPv6 one is the same address.
 func targetAddress(t CertTarget) string {
 	if at, err := netip.ParseAddrPort(t.Address); err == nil {
-		return at.String()
+		return netip.AddrPortFrom(at.Addr().Unmap(), at.Port()).String()
 	}
 	return t.Address
 }

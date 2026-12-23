@@ -9,18 +9,16 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
 
-// A link from a service to a certificate says that a use was seen. That
-// there is none says nothing: no host can show that nobody uses a
-// certificate, and this collector does not try.
+// A link from a service to a certificate says that a handshake showed the
+// use. That there is none says nothing: no host can show that nobody uses a
+// certificate, a use over QUIC alone is not seen, and this collector does
+// not try.
 
 const (
 	handshakeTimeout = 2 * time.Second
@@ -35,65 +33,14 @@ const (
 	// poolPorts is the number of loopback ports above which a service is a
 	// proxy pool, which is not asked port by port.
 	poolPorts = 16
-	// maxQUICConfigBytes is the largest configuration that is read whole.
-	maxQUICConfigBytes = 512 << 10
 )
-
-// quicProgram is a server whose listener may be one that cannot be asked over
-// TCP. Its one configuration file says which certificate it was given. The
-// pattern matches the certificate and never the key, and the file it names
-// is not opened: a path inside a lineage's directory is the link.
-type quicProgram struct {
-	exe, config string
-	cert        *regexp.Regexp
-}
-
-var quicPrograms = []quicProgram{
-	{"hysteria", "/etc/hysteria/config.yaml", regexp.MustCompile(`(?m)^[ \t]*"?cert"?[ \t]*:[ \t]*"?([^"\s,#]+)`)},
-	{"sing-box", "/etc/sing-box/config.json", regexp.MustCompile(`"certificate_path"\s*:\s*"([^"]*)"`)},
-	{"xray", "/usr/local/etc/xray/config.json", regexp.MustCompile(`"certificateFile"\s*:\s*"([^"]*)"`)},
-}
 
 // consumer is one service that was seen to use a lineage.
 type consumer struct {
 	lineage int // index into the scan's lineages
 	service string
-	port    int // 0 when the configuration says so and no handshake did
-	current *bool
-}
-
-// configConsumers links the units that listen on UDP and run a quicProgram
-// to the lineages their configuration names.
-func configConsumers(f *hostFiles, nodeID string, view *hostView, lineages []lineage) []consumer {
-	var out []consumer
-	for _, p := range quicPrograms {
-		var units []string
-		for _, o := range view.owners(ownerUnit) {
-			udp := slices.ContainsFunc(slices.Concat(view.sockets[o], view.highUDP[o]), func(s socket) bool { return s.proto == "udp" })
-			if udp && slices.ContainsFunc(view.processes, func(proc process) bool { return proc.owner == o && proc.exe == p.exe }) {
-				units = append(units, serviceID(nodeID, "systemd", o.name))
-			}
-		}
-		if len(units) == 0 {
-			continue
-		}
-		raw, err := f.read(p.config, maxQUICConfigBytes)
-		if err != nil {
-			continue // costs these links and nothing else
-		}
-		for _, m := range p.cert.FindAllSubmatch(raw, -1) {
-			named := filepath.Clean(string(m[1]))
-			for i, l := range lineages {
-				if !slices.ContainsFunc(l.dirs, func(dir string) bool { return strings.HasPrefix(named, dir+"/") }) {
-					continue
-				}
-				for _, unit := range units {
-					out = append(out, consumer{lineage: i, service: unit})
-				}
-			}
-		}
-	}
-	return out
+	port    int
+	current *bool // nil when the answer is older than the lineage's file
 }
 
 // listener is one TCP address to ask, and the one service that owns it.
@@ -132,7 +79,9 @@ func (c *CertCollector) listeners(nodeID string, view *hostView, containers []Do
 				continue
 			}
 			addr, exact := netip.AddrFrom4([4]byte{127, 0, 0, 1}), false
-			switch parsed, err := netip.ParseAddr(s.addr); {
+			parsed, err := netip.ParseAddr(s.addr)
+			parsed = parsed.Unmap() // as a target at the same address is written
+			switch {
 			case s.addr == "*" || s.addr == "" || (err == nil && parsed == netip.IPv4Unspecified()):
 			case err == nil && parsed == netip.IPv6Unspecified():
 				addr = netip.IPv6Loopback()
@@ -147,6 +96,9 @@ func (c *CertCollector) listeners(nodeID string, view *hostView, containers []Do
 			}
 			at := netip.AddrPortFrom(addr, uint16(s.port)) // #nosec G115 -- a port number ss or Docker printed
 			claims[at] = append(claims[at], claim{listener{at: at, service: id, pid: first.pid}, exact})
+			if view.disputed[s] { // somebody else holds this socket too
+				claims[at] = append(claims[at], claim{listener{at: at}, exact})
+			}
 		}
 	}
 	for _, o := range view.owners(ownerUnit) {
@@ -251,6 +203,7 @@ type passPlan struct {
 	key    string
 	asks   map[string][]string // by address
 	owners map[string]string   // the service that owns an address, where one does
+	files  map[string]bool     // the fingerprints of the lineages' files
 }
 
 // ask adds a name to what an address is asked for, while there is room.
@@ -267,6 +220,7 @@ type consumerPass struct {
 	key    string
 	at     time.Time
 	owners map[string]string
+	files  map[string]bool                 // what the lineages' files were when it began
 	leaves map[string]map[string]*certLeaf // by address and name
 }
 
@@ -281,7 +235,7 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 	if perHandshake <= 0 {
 		perHandshake = handshakeTimeout
 	}
-	result := &consumerPass{key: plan.key, at: at, owners: plan.owners, leaves: make(map[string]map[string]*certLeaf, len(plan.asks))}
+	result := &consumerPass{key: plan.key, at: at, owners: plan.owners, files: plan.files, leaves: make(map[string]map[string]*certLeaf, len(plan.asks))}
 	var mu sync.Mutex
 	var workers sync.WaitGroup
 	queue := make(chan string)
@@ -302,7 +256,9 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 					var network net.Error
 					var op *net.OpError
 					if err == nil {
-						leaves[name] = newCertLeaf(cert)
+						if leaf := newCertLeaf(cert); leaf != nil {
+							leaves[name] = leaf
+						}
 						continue
 					}
 					// An alert or a close may be about this name only. The
@@ -332,7 +288,10 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 }
 
 // handshakeConsumers credits what the addresses presented to the services
-// that own them, now as when they were asked.
+// that own them, now as when they were asked. A certificate that may be an
+// earlier issue of more than one lineage is credited to none. One from before
+// a lineage's file changed shows the use and not whether the service has the
+// new file.
 func handshakeConsumers(pass *consumerPass, listeners []listener, lineages []lineage) []consumer {
 	if pass == nil {
 		return nil
@@ -349,22 +308,33 @@ func handshakeConsumers(pass *consumerPass, listeners []listener, lineages []lin
 			continue // another service took the address since; the next pass asks it
 		}
 		for _, shown := range pass.leaves[at.at.String()] {
+			use := consumer{service: at.service, port: int(at.at.Port())}
+			var earlier []int
 			for i, l := range lineages {
 				if l.leaf == nil {
 					continue
 				}
-				if is, current := l.leaf.version(shown, files); is {
-					out = append(out, consumer{lineage: i, service: at.service, port: int(at.at.Port()), current: &current})
+				switch is, current := l.leaf.version(shown, files); {
+				case current:
+					use.lineage, use.current = i, &current
+					out = append(out, use)
+				case is:
+					earlier = append(earlier, i)
 				}
+			}
+			if len(earlier) == 1 {
+				if use.lineage, use.current = earlier[0], nil; pass.files[lineages[earlier[0]].leaf.SHA256] {
+					use.current = new(bool)
+				}
+				out = append(out, use)
 			}
 		}
 	}
 	return out
 }
 
-// mergeConsumers keeps one entry per lineage, service and port. A handshake
-// says more than the configuration, and the current certificate more than an
-// earlier issue.
+// mergeConsumers keeps one entry per lineage, service and port. The current
+// certificate says more than an earlier issue.
 func mergeConsumers(all []consumer) []consumer {
 	slices.SortStableFunc(all, func(a, b consumer) int {
 		return cmp.Or(cmp.Compare(a.lineage, b.lineage), cmp.Compare(a.service, b.service), cmp.Compare(a.port, b.port))
@@ -373,11 +343,7 @@ func mergeConsumers(all []consumer) []consumer {
 	for _, c := range all {
 		last := len(out) - 1
 		switch {
-		case last < 0 || out[last].lineage != c.lineage || out[last].service != c.service:
-			out = append(out, c)
-		case out[last].port == 0:
-			out[last] = c
-		case out[last].port != c.port:
+		case last < 0 || out[last].lineage != c.lineage || out[last].service != c.service || out[last].port != c.port:
 			out = append(out, c)
 		case c.current != nil && *c.current:
 			out[last] = c
@@ -387,8 +353,9 @@ func mergeConsumers(all []consumer) []consumer {
 }
 
 func (c consumer) attrs() map[string]string {
-	if c.port == 0 {
-		return map[string]string{"how": "config"}
+	attrs := map[string]string{"how": "handshake", "port": strconv.Itoa(c.port)}
+	if c.current != nil {
+		attrs["current"] = strconv.FormatBool(*c.current)
 	}
-	return map[string]string{"how": "handshake", "port": strconv.Itoa(c.port), "current": strconv.FormatBool(*c.current)}
+	return attrs
 }

@@ -71,6 +71,10 @@ type hostView struct {
 	lasting   map[owner]int     // processes that were there one scan ago
 	sockets   map[owner][]socket
 	highUDP   map[owner][]socket
+	// disputed are the sockets that processes of more than one owner hold,
+	// or a process nobody here knows. Only the certificates need it: what
+	// answers at such an address cannot be credited to one service.
+	disputed map[socket]bool
 }
 
 type socket struct {
@@ -89,7 +93,7 @@ type Roster struct {
 	udpSince  map[string]time.Time
 	lastPIDs  map[int]string       // executable by pid, one scan ago
 	hadDocker bool                 // a daemon with its data elsewhere
-	exited    map[string]time.Time // the latest possible exit of each container that is down
+	exited    map[string]time.Time // about when each container that is down went down
 }
 
 func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {
@@ -131,6 +135,7 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		lasting:   map[owner]int{},
 		sockets:   map[owner][]socket{},
 		highUDP:   map[owner][]socket{},
+		disputed:  map[socket]bool{},
 	}
 	pids := make(map[int]string, len(processes))
 	for _, p := range processes { // by pid
@@ -146,14 +151,26 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 	r.lastPIDs = pids
 	low, high := ephemeralRange(root)
 	held := map[string]time.Time{}
+	holders := map[socket]owner{}
 	for _, e := range entries {
+		s := socket{proto: e.Proto, addr: e.Address, port: e.Port}
+		for _, pid := range e.pids {
+			holder, known := v.byPID[pid]
+			if known && holder.kind == ownerInit {
+				continue // it keeps the socket of a service it started
+			}
+			if first, seen := holders[s]; !known || (seen && first != holder) {
+				v.disputed[s] = true
+			} else if !seen {
+				holders[s] = holder
+			}
+		}
 		o, ok := v.byPID[e.PID]
 		// Published container ports belong to the container, and the Docker API
 		// reports them there.
 		if !ok || e.Process == "docker-proxy" {
 			continue
 		}
-		s := socket{proto: e.Proto, addr: e.Address, port: e.Port}
 		if e.Proto != "udp" || e.Port < low || e.Port > high {
 			v.sockets[o] = append(v.sockets[o], s)
 			continue
