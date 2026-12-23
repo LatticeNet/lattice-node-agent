@@ -898,10 +898,12 @@ func main() {
 	cfg.Beacon.Close()
 }
 
+var wgRefreshAvailable = wgrefresh.Available // replaced in tests
+
 // startWGRefresh keeps the node's WireGuard peers with DNS endpoints current.
 // A node of level private does not run it, because it looks the names up.
 func startWGRefresh(ctx context.Context, cfg agentConfig) {
-	if cfg.WGReresolveInterval <= 0 || !wgrefresh.Available(wgrefresh.DefaultInterface) {
+	if cfg.WGReresolveInterval <= 0 || !wgRefreshAvailable(wgrefresh.DefaultInterface) {
 		return
 	}
 	if refresher, err := wgrefresh.New(wgrefresh.DefaultInterface); err == nil {

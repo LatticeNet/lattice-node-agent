@@ -117,6 +117,34 @@ func assertPrivateBody(t *testing.T, raw string) {
 	}
 }
 
+// The private loop does not come near the WireGuard refresh, even when a
+// setting asks for it.
+func TestPrivateLoopRunsNoWireGuardRefresh(t *testing.T) {
+	asked := false
+	original := wgRefreshAvailable
+	wgRefreshAvailable = func(string) bool { asked = true; return false }
+	defer func() { wgRefreshAvailable = original }()
+	server := newPlaneStub(t)
+	cfg := agentConfig{Level: model.AgentLevelPrivate, Server: server.URL, NodeID: "node-a", Token: "token-a", WGReresolveInterval: time.Minute}
+	cfg.planes = openControlPlanes(cfg, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runPrivate(ctx, cfg, 5*time.Millisecond)
+	}()
+	waitFor(t, "beats", func() bool { return server.count("/api/agent/metrics") >= 3 })
+	cancel()
+	<-done
+	if asked {
+		t.Error("the private loop looked for WireGuard peers to refresh")
+	}
+	startWGRefresh(context.Background(), cfg)
+	if !asked {
+		t.Error("the refresh of the other levels does not ask")
+	}
+}
+
 // planeStub is a control plane that can be switched off; it records paths.
 type planeStub struct {
 	*httptest.Server
