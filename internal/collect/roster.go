@@ -91,9 +91,9 @@ type Roster struct {
 	DockerDir string // default /var/lib/docker/containers
 
 	udpSince  map[string]time.Time
-	lastPIDs  map[int]string // executable by pid, one scan ago
-	hadDocker bool           // a daemon with its data elsewhere
-	exited    map[string]exitSeen
+	lastPIDs  map[int]string       // executable by pid, one scan ago
+	hadDocker bool                 // a daemon with its data elsewhere
+	exited    map[string]time.Time // the latest possible exit of each container that is down
 }
 
 func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {

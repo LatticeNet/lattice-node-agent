@@ -885,10 +885,10 @@ func TestAnExitedContainerSaysSinceWhen(t *testing.T) {
 	list(scanTime, exits...)
 	first, want := scan(scanTime)
 	for id, since := range map[string]string{
-		"container/seconds-0": "2026-12-22T00:00:00Z", "container/minutes-1": "2026-12-22T00:00:00Z", "container/hours-2": "2026-12-22T00:00:00Z",
-		"container/days-3": "2026-12-20T00:00:00Z", "container/weeks-4": "2026-12-08T00:00:00Z", "container/months-5": "2026-06-25T00:00:00Z",
-		"container/years-6":    "2024-12-22T00:00:00Z",
-		"compose/stack/web":    "2026-12-20T00:00:00Z", // the replica that went down last
+		"container/seconds-0": "2026-12-22T12:00:05Z", "container/minutes-1": "2026-12-22T11:59:10Z", "container/hours-2": "2026-12-22T10:30:10Z",
+		"container/days-3": "2026-12-20T12:30:10Z", "container/weeks-4": "2026-12-08T12:30:10Z", "container/months-5": "2026-06-25T12:30:10Z",
+		"container/years-6":    "2024-12-22T12:30:10Z",
+		"compose/stack/web":    "2026-12-20T12:30:10Z", // the replica that went down last
 		"compose/half/web":     "",                     // one replica still runs
 		"container/foreign-11": "", "container/endless-12": "", "container/blank-13": "",
 	} {
@@ -908,7 +908,7 @@ func TestAnExitedContainerSaysSinceWhen(t *testing.T) {
 	at := scanTime.Add(30 * 24 * time.Hour)
 	exits[4].at = at.Add(-20 * time.Second)
 	list(at, exits...)
-	if got, _ := scan(at); got["service:node-1/container/weeks-4"].state.Since != "2027-01-21T00:00:00Z" || got["service:node-1/container/days-3"].state.Since != "2026-12-20T00:00:00Z" {
+	if got, _ := scan(at); got["service:node-1/container/weeks-4"].state.Since != "2027-01-21T11:59:50Z" || got["service:node-1/container/days-3"].state.Since != "2026-12-20T12:30:10Z" {
 		t.Errorf("a newer exit: %q, and the one next to it %q", got["service:node-1/container/weeks-4"].state.Since, got["service:node-1/container/days-3"].state.Since)
 	}
 	// Another was seen running in between.
@@ -919,7 +919,7 @@ func TestAnExitedContainerSaysSinceWhen(t *testing.T) {
 	}
 	exits[5] = exit{name: "months", status: "Exited (1) 40 seconds ago"}
 	list(at.Add(2*time.Minute), exits...)
-	if got, _ := scan(at.Add(2 * time.Minute)); got["service:node-1/container/months-5"].state.Since != "2027-01-21T00:00:00Z" {
+	if got, _ := scan(at.Add(2 * time.Minute)); got["service:node-1/container/months-5"].state.Since != "2027-01-21T12:01:30Z" {
 		t.Errorf("after it ran again: %q", got["service:node-1/container/months-5"].state.Since)
 	}
 }
@@ -934,8 +934,29 @@ func TestOneExitIsNotReadAsTwo(t *testing.T) {
 	first, _ := scan(at)
 	list(at.Add(65*time.Second), down) // "About a minute ago", five seconds before it would say two
 	second, _ := scan(at.Add(65 * time.Second))
-	if a, b := first["service:node-1/container/job-0"].state.Since, second["service:node-1/container/job-0"].state.Since; a != "2027-02-28T00:00:00Z" || b != a {
+	if a, b := first["service:node-1/container/job-0"].state.Since, second["service:node-1/container/job-0"].state.Since; a != "2027-02-28T23:59:09Z" || b != a {
 		t.Errorf("since %q, then %q", a, b)
+	}
+}
+
+// Whatever the age and whenever the agent first sees it, also right after a
+// restart: the time is never before the exit, so nothing is listed for
+// clean-up early.
+func TestAnExitIsNeverDatedBeforeItHappened(t *testing.T) {
+	for _, late := range []time.Duration{0, 9 * time.Second} {
+		list, scan := exitHost(t)
+		var exits []exit
+		for age := 400 * time.Millisecond; age < 900*24*time.Hour; age = age*107/100 + 700*time.Millisecond {
+			exits = append(exits, exit{name: "job", at: scanTime.Add(-age)})
+		}
+		list(scanTime.Add(late), exits...)
+		got, _ := scan(scanTime)
+		for i, e := range exits {
+			since, err := time.Parse(time.RFC3339, got[fmt.Sprintf("service:node-1/container/job-%d", i)].state.Since)
+			if err != nil || since.Before(e.at) || since.After(scanTime.Add(time.Minute)) {
+				t.Errorf("down since %s, and it went down at %s, %s before the scan (%v)", since, e.at, scanTime.Sub(e.at), err)
+			}
+		}
 	}
 }
 

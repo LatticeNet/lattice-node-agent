@@ -231,12 +231,6 @@ func (g containerGroup) state() serviceState {
 	return worst
 }
 
-// exitSeen is what the Status text of an exited container has told so far.
-type exitSeen struct {
-	since  time.Time // the day derived first, which is the one reported
-	latest time.Time // the latest moment the exit can have happened
-}
-
 var (
 	exitedAgoRe = regexp.MustCompile(`^Exited \(\d+\) (?:(Less than a second)|About (a minute|an hour)|(\d{1,4}) (second|minute|hour|day|week|month|year)s?) ago$`)
 	exitUnits   = map[string]time.Duration{
@@ -263,50 +257,58 @@ func exitAge(status string) (age, unit time.Duration, ok bool) {
 	return time.Duration(n) * exitUnits[m[4]], exitUnits[m[4]], true
 }
 
-// exitedSince gives the day each exited container went down. Docker's list
-// has no exit time, only a text that says how long ago, in units that grow
-// with the age, and inspect is not asked because it returns the environment.
-// A day derived from "3 weeks ago" moves forward every day for a week and
-// then jumps back, which would change the batch on each of those days. So the
-// first day is kept for as long as the container stays down, and replaced only
-// when the text can no longer mean the same exit.
+// exitedSince gives, for each exited container, the latest moment it can have
+// gone down. Docker's list has no exit time, only a text that says how long
+// ago, in units that grow with the age, and inspect is not asked because it
+// returns the environment. The time is never before the real exit, so nothing
+// that counts days from it starts early.
+//
+// A time derived from "3 weeks ago" moves forward with every scan for a week
+// and then jumps back, which would change the batch each time. So the first
+// one is kept for as long as the container stays down, and replaced only when
+// the text can no longer mean the same exit. After a restart of the agent the
+// time is derived again, and can then be earlier than before by up to one
+// unit of the text, though still not before the real exit.
 func (r *Roster) exitedSince(list []DockerContainerSummary, at time.Time) map[string]time.Time {
-	still := make(map[string]exitSeen, len(r.exited))
 	out := map[string]time.Time{}
 	for _, c := range list {
 		if c.State != "exited" {
 			continue
 		}
-		seen, known := r.exited[c.ID]
+		latest, known := r.exited[c.ID]
 		if age, unit, ok := exitAge(c.Status); ok {
-			// Docker wrote the text up to a cycle's ten seconds after at.
-			earliest, latest := at.Add(-age-unit), at.Add(-age+10*time.Second)
-			if !known || earliest.After(seen.latest) {
-				seen = exitSeen{since: at.Add(-age).UTC().Truncate(24 * time.Hour), latest: latest}
+			// The real age is the shown one or more, except that Docker
+			// wrote the text up to a cycle's ten seconds after at, and from
+			// an hour on rounds to the nearest hour before it counts.
+			bound := at.Add(-age + 10*time.Second)
+			if unit >= time.Hour {
+				bound = bound.Add(30 * time.Minute)
+			}
+			if earliest := at.Add(-age - unit); !known || earliest.After(latest) {
+				latest = bound
 			}
 		} else if !known {
 			continue // a text nobody here can read
 		}
-		still[c.ID] = seen
-		out[c.ID] = seen.since
+		out[c.ID] = latest
 	}
-	r.exited = still
+	r.exited = out
 	return out
 }
 
-// downSince is the day the last replica went down, known when all are down.
+// downSince is when the last replica went down, known when all are down.
 func (g containerGroup) downSince(exited map[string]time.Time) string {
 	var last time.Time
 	for _, m := range g.members {
-		day, ok := exited[m.ID]
+		down, ok := exited[m.ID]
 		if !ok {
 			return ""
 		}
-		if day.After(last) {
-			last = day
+		if down.After(last) {
+			last = down
 		}
 	}
-	return last.Format(time.RFC3339)
+	return last.UTC().Format(time.RFC3339)
 }
 
 // serviceLabelKeys are the org.latticenet.service.* labels that may leave the
