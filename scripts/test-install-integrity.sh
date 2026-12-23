@@ -133,7 +133,7 @@ for expected in \
   'LATTICE_TASK_OUTBOX_DIR="${LATTICE_TASK_OUTBOX_DIR:-}"' \
   'LATTICE_TASK_OUTBOX_DIR=$(quote_env "${LATTICE_TASK_OUTBOX_DIR:-}")' \
   'chown "$run_user:$run_group" "$task_outbox_leaf"' \
-  'LATTICE_LINECHAIN_TXN_DIR="$linechain_txn_dir"' \
+  'LATTICE_LINECHAIN_TXN_DIR="${LATTICE_LINECHAIN_TXN_DIR:-}"' \
   'LATTICE_LINECHAIN_TXN_DIR=$(quote_env "$linechain_txn_dir")' \
   'prepare_linechain_txn_dir' \
   'chmod 0700 "$linechain_txn_dir"' \
@@ -153,7 +153,7 @@ for expected in \
   'LATTICE_NO_LOG_TAIL="${LATTICE_NO_LOG_TAIL:-}"' \
   'LATTICE_SSH_ALERTS LATTICE_LOG_PATH_ALLOW LATTICE_NO_LOG_TAIL' \
   'LATTICE_LOG_PATH_ALLOW=$(quote_env "${LATTICE_LOG_PATH_ALLOW:-}")' \
-  'LATTICE_NO_LOG_TAIL=$(quote_env "${LATTICE_NO_LOG_TAIL:-0}")' \
+  'LATTICE_NO_LOG_TAIL=$(quote_env "${LATTICE_NO_LOG_TAIL-0}")' \
   '<key>LATTICE_LOG_PATH_ALLOW</key>' \
   '<key>LATTICE_NO_LOG_TAIL</key>'
 do
@@ -1022,6 +1022,7 @@ for round in 1 2; do
   expect_setting linux LATTICE_DISABLE_COLLECTORS certs,units
   expect_setting linux LATTICE_NOT_KNOWN_YET "it's \$(touch $PWNED) & <x>"
   expect_setting linux LATTICE_ACCEPT_PUSHED_FALLBACKS 0
+  expect_setting linux LATTICE_EMPTY_SETTING ""
   expect_setting linux LATTICE_HOME "$KEEP_TMP/linux"
   [ "$(grep -c '^LATTICE_REPORT_FACTS=' "$KEEP_TMP/linux/lattice-agent.env")" = 1 ] || keep_fail linux "a setting is there twice"
   [ "$(cat "$KEEP_TMP/linux/chown.calls")" = "chown 0:0 $KEEP_TMP/linux" ] || keep_fail linux "root is not made the owner of the home"
@@ -1070,7 +1071,7 @@ cat >"$KEEP_MAC/agent.plist" <<'EOF'
 		<key>LATTICE_LEVEL</key>
 		<string>private</string>
 		<key>LATTICE_NODE_TOKEN</key>
-		<string>not-carried</string>
+		<string>node-token-keep</string>
 		<key>LATTICE_NO_EXEC</key>
 		<string>1</string>
 		<key>LATTICE_NOT_KNOWN_YET</key>
@@ -1108,5 +1109,191 @@ cp "$KEEP_MAC/agent.plist" "$KEEP_TMP/before.plist"
 printf 'bplist00' >"$KEEP_MAC/agent.plist"
 if run_keep mac "$SRC_BIN"; then keep_fail mac "a plist it cannot read was replaced"; fi
 grep -Fq "is a binary plist" "$KEEP_MAC/install.log" || keep_fail mac "the refusal of a binary plist is not clear"
+
+# expect_untouched NAME NEEDLE: the run was refused saying NEEDLE, before a
+# download, a change of owner or a change to a file saved in $KEEP_TMP/NAME.was.
+expect_untouched() {
+  grep -Fq -- "$2" "$KEEP_TMP/$1/install.log" || keep_fail "$1" "the refusal does not say: $2"
+  [ ! -s "$KEEP_TMP/$1/calls" ] || keep_fail "$1" "it downloaded before it refused"
+  [ ! -s "$KEEP_TMP/$1/chown.calls" ] || keep_fail "$1" "it changed an owner before it refused"
+  for was in "$KEEP_TMP/$1.was"/*; do
+    cmp -s "$was" "$KEEP_TMP/$1/${was##*/}" || keep_fail "$1" "it changed ${was##*/} before it refused"
+  done
+}
+# keep_env NAME [LINE ...]: a fresh home whose env file enrolls the node and
+# holds each LINE.
+keep_env() {
+  keep_name="$1"
+  shift
+  mkdir -p "$KEEP_TMP/$keep_name" "$KEEP_TMP/$keep_name.was"
+  printf '%s\n' "LATTICE_SERVER='https://lattice.example.com'" "LATTICE_NODE_ID='node-keep'" \
+    "LATTICE_NODE_TOKEN='node-token-keep'" "$@" >"$KEEP_TMP/$keep_name/lattice-agent.env"
+  cp "$KEEP_TMP/$keep_name/lattice-agent.env" "$KEEP_TMP/$keep_name.was/"
+}
+# keep_plist NAME [KEY VALUE ...]: the launchd service of that home.
+keep_plist() {
+  keep_name="$1"
+  shift
+  {
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>EnvironmentVariables</key><dict>\n'
+    while [ "$#" -gt 0 ]; do printf '<key>%s</key>\n<string>%s</string>\n' "$1" "$2"; shift 2; done
+    printf '</dict>\n</dict></plist>\n'
+  } >"$KEEP_TMP/$keep_name/agent.plist"
+  cp "$KEEP_TMP/$keep_name/agent.plist" "$KEEP_TMP/$keep_name.was/"
+}
+
+# The state and transaction directories of the install stay where they are,
+# with what is in them. A value given to the run wins, the default is last.
+keep_env dirs "LATTICE_LOG_STATE_DIR='$KEEP_TMP/dirs/my state'" "LATTICE_LINECHAIN_TXN_DIR='$KEEP_TMP/dirs/my-txn'"
+mkdir -p "$KEEP_TMP/dirs/my state" "$KEEP_TMP/dirs/my-txn"
+printf '{"phase":"prepared"}\n' >"$KEEP_TMP/dirs/my-txn/journal.json"
+printf 'node-canonical\n' >"$KEEP_TMP/dirs/my state/canonical-node-id"
+for round in 1 2; do
+  run_keep_linux dirs
+  expect_setting dirs LATTICE_LOG_STATE_DIR "$KEEP_TMP/dirs/my state"
+  expect_setting dirs LATTICE_LINECHAIN_TXN_DIR "$KEEP_TMP/dirs/my-txn"
+  [ "$(cat "$KEEP_TMP/dirs/my-txn/journal.json")" = '{"phase":"prepared"}' ] || keep_fail dirs "the journal is gone"
+  [ ! -e "$KEEP_TMP/dirs/state" ] || keep_fail dirs "a second state directory was made"
+done
+run_keep_linux dirs LATTICE_AGENT_STATE="$KEEP_TMP/dirs/given" LATTICE_LINECHAIN_TXN_DIR="$KEEP_TMP/dirs/given-txn"
+expect_setting dirs LATTICE_LOG_STATE_DIR "$KEEP_TMP/dirs/given"
+expect_setting dirs LATTICE_LINECHAIN_TXN_DIR "$KEEP_TMP/dirs/given-txn"
+run_keep_linux dirs LATTICE_LOG_STATE_DIR="$KEEP_TMP/dirs/given-2"
+expect_setting dirs LATTICE_LOG_STATE_DIR "$KEEP_TMP/dirs/given-2"
+expect_setting dirs LATTICE_LINECHAIN_TXN_DIR "$KEEP_TMP/dirs/given-txn"
+keep_env dirs-default
+run_keep_linux dirs-default
+expect_setting dirs-default LATTICE_LOG_STATE_DIR "$KEEP_TMP/dirs-default/state"
+expect_setting dirs-default LATTICE_LINECHAIN_TXN_DIR "$KEEP_TMP/dirs-default/state/linechain-txn"
+keep_env dirs-root "LATTICE_LOG_STATE_DIR='/var'"
+if run_keep dirs-root "$KEEP_BIN"; then keep_fail dirs-root "a system directory was taken as state"; fi
+expect_untouched dirs-root "must not be a filesystem or system root"
+# The re-exec through sudo hands over what the run was given, not the defaults
+# it worked out.
+keep_env dirs-sudo "LATTICE_LOG_STATE_DIR='$KEEP_TMP/dirs-sudo/my-state'" "LATTICE_LINECHAIN_TXN_DIR='$KEEP_TMP/dirs-sudo/my-txn'"
+run_keep dirs-sudo "$SUDO_BIN" || keep_fail dirs-sudo "install failed"
+expect_setting dirs-sudo LATTICE_LOG_STATE_DIR "$KEEP_TMP/dirs-sudo/my-state"
+expect_setting dirs-sudo LATTICE_LINECHAIN_TXN_DIR "$KEEP_TMP/dirs-sudo/my-txn"
+
+# A home the install names is found without LATTICE_HOME. Never on a host that
+# has an agent of its own in the default place.
+if [ ! -e /opt/lattice ]; then
+  mkdir -p "$KEEP_TMP/home-kept" "$KEEP_TMP/home-kept.was" "$KEEP_TMP/home-real"
+  keep_plist home-kept LATTICE_HOME "$KEEP_TMP/home-real" LATTICE_SERVER https://lattice.example.com LATTICE_NODE_ID node-keep LATTICE_NODE_TOKEN token-keep
+  run_keep home-kept "$SRC_BIN" LATTICE_HOME= || keep_fail home-kept "install failed"
+  [ ! -e /opt/lattice ] || keep_fail home-kept "it installed into the default home"
+  [ -f "$KEEP_TMP/home-real/lattice-agent" ] || keep_fail home-kept "the binary is not in the home of the install"
+  grep -Fq "<key>LATTICE_HOME</key><string>$KEEP_TMP/home-real</string>" "$KEEP_TMP/home-kept/agent.plist" || keep_fail home-kept "the home was replaced"
+fi
+
+# An empty value stays empty, also where the installer has a default.
+keep_env empty "LATTICE_EMPTY_SETTING=''" "LATTICE_EMPTY_BARE=" "LATTICE_TERMINAL_TRANSPORT=''" "LATTICE_LEVEL=''"
+for round in 1 2; do
+  run_keep_linux empty
+  for key in LATTICE_EMPTY_SETTING LATTICE_EMPTY_BARE LATTICE_TERMINAL_TRANSPORT LATTICE_LEVEL; do expect_setting empty "$key" ""; done
+  expect_setting empty LATTICE_IP_MODE auto
+done
+mkdir -p "$KEEP_TMP/empty-mac" "$KEEP_TMP/empty-mac.was"
+keep_env empty-mac
+keep_plist empty-mac LATTICE_EMPTY_SETTING ""
+printf '<key>LATTICE_EMPTY_ELEMENT</key><string/>\n' >>"$KEEP_TMP/empty-mac/agent.plist"
+run_keep empty-mac "$SRC_BIN" || keep_fail empty-mac "install failed"
+for key in LATTICE_EMPTY_SETTING LATTICE_EMPTY_ELEMENT; do
+  expect_setting empty-mac "$key" ""
+  grep -Fq "<key>$key</key><string></string>" "$KEEP_TMP/empty-mac/agent.plist" || keep_fail empty-mac "$key is not in the plist"
+done
+
+# A line break in a value is refused by the setting's name, never its value.
+CR="$(printf '\r')"
+keep_env lines-env "LATTICE_DESC='secret-row1
+secret-row2'"
+keep_env lines-cr "LATTICE_DESC='secret-row1${CR}secret-row2'"
+keep_env lines-token "LATTICE_NOTE='x'"
+printf "LATTICE_NODE_TOKEN='secret-row1\nsecret-row2'\n" >>"$KEEP_TMP/lines-token/lattice-agent.env"
+cp "$KEEP_TMP/lines-token/lattice-agent.env" "$KEEP_TMP/lines-token.was/"
+keep_env lines-given
+for name in lines-env lines-cr lines-token lines-given; do
+  want=LATTICE_DESC
+  given=LATTICE_NOTE=x
+  case "$name" in
+    lines-token) want=LATTICE_NODE_TOKEN ;;
+    lines-given) want=LATTICE_IP_SCRIPT; given="LATTICE_IP_SCRIPT=secret-row1
+secret-row2" ;;
+  esac
+  if run_keep "$name" "$KEEP_BIN" "$given"; then keep_fail "$name" "a value with a line break was accepted"; fi
+  expect_untouched "$name" "$want has a line break in its value"
+  if grep -Fq secret-row "$KEEP_TMP/$name/install.log"; then keep_fail "$name" "the refusal shows the value"; fi
+done
+keep_env lines-mac
+keep_plist lines-mac LATTICE_DESC "secret-row1
+secret-row2"
+if run_keep lines-mac "$SRC_BIN"; then keep_fail lines-mac "a value with a line break was accepted"; fi
+expect_untouched lines-mac "LATTICE_DESC has a line break in its value"
+# A value given to the run replaces it.
+run_keep_linux lines-env LATTICE_DESC=one-row
+expect_setting lines-env LATTICE_DESC one-row
+
+# On macOS the plist is the source of every setting, the server and the
+# identity included; the env file only adds what the plist does not have.
+keep_env source-mac "LATTICE_CERT_TARGETS='only.example.com:443'"
+keep_plist source-mac LATTICE_SERVER https://new.example.com LATTICE_NODE_ID node-keep LATTICE_NODE_TOKEN node-token-keep
+for round in 1 2; do
+  run_keep source-mac "$SRC_BIN" || keep_fail source-mac "install failed"
+  expect_setting source-mac LATTICE_SERVER https://new.example.com
+  grep -Fq '<key>LATTICE_SERVER</key><string>https://new.example.com</string>' "$KEEP_TMP/source-mac/agent.plist" || keep_fail source-mac "the plist lost its server"
+  [ "$round" = 2 ] || grep -Fq "not in the plist: LATTICE_CERT_TARGETS" "$KEEP_TMP/source-mac/install.log" || keep_fail source-mac "a setting added from the env file is not named"
+done
+mkdir -p "$KEEP_TMP/plist-only" "$KEEP_TMP/plist-only.was"
+keep_plist plist-only LATTICE_SERVER https://new.example.com LATTICE_NODE_ID node-plist LATTICE_NODE_TOKEN 'tok&amp;en'
+run_keep plist-only "$SRC_BIN" || keep_fail plist-only "a plist without an env file is not enough"
+expect_setting plist-only LATTICE_NODE_ID node-plist
+expect_setting plist-only LATTICE_NODE_TOKEN 'tok&en'
+keep_env conflict-id
+keep_plist conflict-id LATTICE_NODE_ID node-other LATTICE_NODE_TOKEN node-token-keep
+keep_env conflict-token
+keep_plist conflict-token LATTICE_NODE_ID node-keep LATTICE_NODE_TOKEN secret-other
+if run_keep conflict-id "$SRC_BIN"; then keep_fail conflict-id "two node ids were accepted"; fi
+expect_untouched conflict-id "LATTICE_NODE_ID differs between"
+if run_keep conflict-token "$SRC_BIN" LATTICE_NODE_ID=node-keep; then keep_fail conflict-token "two tokens were accepted"; fi
+expect_untouched conflict-token "LATTICE_NODE_TOKEN differs between"
+if grep -Fq -e secret-other -e node-token-keep "$KEEP_TMP/conflict-token/install.log"; then keep_fail conflict-token "the refusal shows a token"; fi
+# Both given to the run settle it.
+run_keep conflict-token "$SRC_BIN" LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-given || keep_fail conflict-token "a full identity does not settle it"
+expect_setting conflict-token LATTICE_NODE_TOKEN token-given
+
+# Line endings of another system are not part of a value.
+keep_env crlf "LATTICE_LEVEL='observe'" "LATTICE_NOTE=\"\$LATTICE_NOT_SET\"" "LATTICE_REPORT_FACTS=0" "LATTICE_EMPTY_BARE="
+awk '{ printf "%s\r\n", $0 }' "$KEEP_TMP/crlf.was/lattice-agent.env" >"$KEEP_TMP/crlf/lattice-agent.env"
+for round in 1 2; do
+  run_keep_linux crlf
+  expect_setting crlf LATTICE_LEVEL observe
+  expect_setting crlf LATTICE_REPORT_FACTS 0
+  expect_setting crlf LATTICE_EMPTY_BARE ""
+  expect_setting crlf LATTICE_NODE_TOKEN node-token-keep
+done
+if grep -q "$CR" "$KEEP_TMP/crlf/lattice-agent.env"; then keep_fail crlf "a carriage return was written back"; fi
+keep_env crlf-mac
+keep_plist crlf-mac LATTICE_LEVEL observe LATTICE_REPORT_FACTS 0
+awk '{ printf "%s\r\n", $0 }' "$KEEP_TMP/crlf-mac.was/agent.plist" >"$KEEP_TMP/crlf-mac/agent.plist"
+run_keep crlf-mac "$SRC_BIN" || keep_fail crlf-mac "install failed"
+expect_setting crlf-mac LATTICE_LEVEL observe
+expect_setting crlf-mac LATTICE_REPORT_FACTS 0
+
+# Until the new binary is verified an install stays as it is: owners, modes
+# and directories.
+keep_env unverified "LATTICE_LINECHAIN_TXN_DIR='$KEEP_TMP/unverified/txn'" "LATTICE_TASK_WORK_ROOT='$KEEP_TMP/unverified/work'" \
+  "LATTICE_TASK_OUTBOX_DIR='$KEEP_TMP/unverified/outbox'"
+mkdir -p "$KEEP_TMP/unverified/txn" "$KEEP_TMP/unverified/work" "$KEEP_TMP/unverified/outbox/task-outbox"
+( cd "$KEEP_TMP/unverified" && chmod 0755 . txn work outbox outbox/task-outbox )
+modes() { ( cd "$KEEP_TMP/unverified" && ls -ld . txn work outbox outbox/task-outbox | awk '{ print substr($1, 1, 10) }'; ls -A | grep -v -e '^calls$' -e '^install.log$' ); }
+: >"$KEEP_TMP/unverified/chown.calls"
+modes >"$KEEP_TMP/modes.before"
+if run_keep unverified "$KEEP_BIN" LATTICE_AGENT_SOURCES="r=https://release-down.example.com/x"; then keep_fail unverified "installed without a source"; fi
+grep -Fq "download failed" "$KEEP_TMP/unverified/install.log" || keep_fail unverified "it failed before the download"
+modes >"$KEEP_TMP/modes.after"
+cmp -s "$KEEP_TMP/modes.before" "$KEEP_TMP/modes.after" || keep_fail unverified "a failed download changed the install: $(cat "$KEEP_TMP/modes.after")"
+[ ! -s "$KEEP_TMP/unverified/chown.calls" ] || keep_fail unverified "a failed download changed an owner"
+run_keep_linux unverified
+[ "$(modes | head -5 | tr '\n' ' ')" = "drwxr-x--- drwxr-xr-x drwx------ drwx------ drwx------ " ] || keep_fail unverified "the modes were not set: $(modes)"
 
 printf 'install integrity contract ok\n'

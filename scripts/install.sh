@@ -10,16 +10,17 @@
 # sudo re-exec hands it over in a 0600 file, not on sudo's command line.
 set -eu
 
+# What this run was given is kept apart from the defaults: a setting of the
+# existing install comes between the two (load_existing_config).
+given_home="${LATTICE_HOME:-}"
 LATTICE_HOME="${LATTICE_HOME:-/opt/lattice}"
 repo="${LATTICE_AGENT_REPO:-LatticeNet/lattice-node-agent}"
 version="${LATTICE_AGENT_VERSION:-latest}"
 server="${LATTICE_SERVER:-}"
 node_id="${LATTICE_NODE_ID:-}"
 token="${LATTICE_NODE_TOKEN:-}"
-bin_path="${LATTICE_AGENT_BIN:-$LATTICE_HOME/lattice-agent}"
-env_path="${LATTICE_AGENT_ENV:-$LATTICE_HOME/lattice-agent.env}"
-state_dir="${LATTICE_AGENT_STATE:-$LATTICE_HOME/state}"
-linechain_txn_dir="${LATTICE_LINECHAIN_TXN_DIR:-$state_dir/linechain-txn}"
+bin_path="${LATTICE_AGENT_BIN:-}"
+env_path="${LATTICE_AGENT_ENV:-}"
 service_name="${LATTICE_AGENT_SERVICE:-lattice-agent}"
 run_user="${LATTICE_AGENT_RUN_USER:-}"
 run_group="${LATTICE_AGENT_RUN_GROUP:-}"
@@ -112,11 +113,11 @@ if [ "$(id -u)" -ne 0 ]; then
     fi
     sudo_rc=0
     sudo \
-      LATTICE_HOME="$LATTICE_HOME" LATTICE_AGENT_REPO="$repo" LATTICE_AGENT_VERSION="$version" \
+      LATTICE_HOME="$given_home" LATTICE_AGENT_REPO="$repo" LATTICE_AGENT_VERSION="$version" \
       LATTICE_AGENT_SOURCES="${LATTICE_AGENT_SOURCES:-}" LATTICE_AGENT_SHA256="${LATTICE_AGENT_SHA256:-}" \
       LATTICE_SERVER="$server" LATTICE_NODE_ID="$node_id" LATTICE_NODE_TOKEN_FILE="$token_file" \
-      LATTICE_AGENT_BIN="$bin_path" LATTICE_AGENT_ENV="$env_path" LATTICE_AGENT_STATE="$state_dir" \
-      LATTICE_AGENT_SERVICE="$service_name" \
+      LATTICE_AGENT_BIN="$bin_path" LATTICE_AGENT_ENV="$env_path" LATTICE_AGENT_STATE="${LATTICE_AGENT_STATE:-}" \
+      LATTICE_LOG_STATE_DIR="${LATTICE_LOG_STATE_DIR:-}" LATTICE_AGENT_SERVICE="${LATTICE_AGENT_SERVICE:-}" \
       LATTICE_AGENT_RUN_USER="${LATTICE_AGENT_RUN_USER:-}" \
       LATTICE_AGENT_RUN_GROUP="${LATTICE_AGENT_RUN_GROUP:-}" \
       LATTICE_AGENT_CREATE_USER="${LATTICE_AGENT_CREATE_USER:-}" \
@@ -131,7 +132,7 @@ if [ "$(id -u)" -ne 0 ]; then
       LATTICE_TASK_CGROUP_CPU_MAX="${LATTICE_TASK_CGROUP_CPU_MAX:-}" \
       LATTICE_TASK_WORK_ROOT="${LATTICE_TASK_WORK_ROOT:-}" \
       LATTICE_TASK_OUTBOX_DIR="${LATTICE_TASK_OUTBOX_DIR:-}" \
-      LATTICE_LINECHAIN_TXN_DIR="$linechain_txn_dir" \
+      LATTICE_LINECHAIN_TXN_DIR="${LATTICE_LINECHAIN_TXN_DIR:-}" \
       LATTICE_AGENT_ALLOW_TERMINAL="${LATTICE_AGENT_ALLOW_TERMINAL:-}" \
       LATTICE_TERMINAL_TRANSPORT="${LATTICE_TERMINAL_TRANSPORT:-}" \
       LATTICE_IP_MODE="${LATTICE_IP_MODE:-}" LATTICE_IP_RESOLVERS="${LATTICE_IP_RESOLVERS:-}" \
@@ -203,19 +204,23 @@ fi
 # Re-running the installer must upgrade the service that is already installed
 # instead of creating a second agent for the same machine. Explicit env values
 # (LATTICE_AGENT_BIN, LATTICE_AGENT_ENV, LATTICE_AGENT_SERVICE, etc.) still win.
-read_env_value() {
-  key="$1"
-  file="$2"
+nl='
+'
+cr="$(printf '\r')"
+
+# setting_in TEXT KEY prints "=VALUE." when TEXT, the lines of an env file,
+# sets KEY, and nothing when it does not or the shell cannot read it. The full
+# stop keeps a line break at the end of the value.
+setting_in() {
   (
-    set +e # one line the shell cannot run must not hide the settings after it
-    set -a
-    # shellcheck disable=SC1090
-    . "$file"
-    set +a
-    eval "printf '%s' \"\${$key:-}\""
+    set +eu    # one line the shell cannot run must not hide those after it
+    unset "$2" # a value given to this run is not the file's
+    eval "$1" >/dev/null 2>&1 </dev/null
+    eval "[ -z \"\${$2+set}\" ] || printf '=%s.' \"\${$2}\""
   ) 2>/dev/null || true
 }
 
+default_state_dir=""
 detect_systemd_install() {
   [ "$os" = "linux" ] || return 0
   have systemctl || return 0
@@ -231,13 +236,13 @@ detect_systemd_install() {
       *) continue ;;
     esac
     service_name="$candidate"
-    [ -n "${LATTICE_AGENT_BIN:-}" ] || bin_path="$detected_bin"
-    if [ -z "${LATTICE_AGENT_ENV:-}" ]; then
+    [ -n "$bin_path" ] || bin_path="$detected_bin"
+    if [ -z "$env_path" ]; then
       detected_env="$(sed -n 's/^EnvironmentFile=-\{0,1\}//p' "$unit" | sed -n '1p' | awk '{print $1}')"
       [ -n "$detected_env" ] && env_path="$detected_env"
     fi
-    if [ -z "${LATTICE_AGENT_STATE:-}" ] && [ "$env_path" = "/opt/lattice/node-agent/agent.env" ]; then
-      state_dir="/opt/lattice/node-agent/state"
+    if [ "$env_path" = "/opt/lattice/node-agent/agent.env" ]; then
+      default_state_dir="/opt/lattice/node-agent/state"
     fi
     if [ -z "${LATTICE_AGENT_RUN_USER:-}" ]; then
       detected_user="$(sed -n 's/^User=//p' "$unit" | sed -n '1p')"
@@ -249,51 +254,53 @@ detect_systemd_install() {
     fi
     log "adopting existing service ${service_name}.service"
     log "effective binary -> $bin_path"
-    log "effective env -> $env_path"
+    log "effective env -> ${env_path:-$LATTICE_HOME/lattice-agent.env}"
     return 0
   done
 }
 
 # carried_keys names every LATTICE_* setting found in the existing install.
-# The value of KEY is in the shell variable carried_KEY, apart from the
-# installer's own variables: a setting this installer does not know is written
-# back as it was and changes nothing here.
+# The value of KEY, which may be empty, is in the shell variable carried_KEY,
+# apart from the installer's own variables: a setting this installer does not
+# know is written back as it was and changes nothing here.
 carried_keys=""
 
-# carry_settings FILE remembers each LATTICE_* setting of an env file that no
-# file before it had.
+# carry_settings TEXT NAME remembers each LATTICE_* setting in TEXT, the lines
+# of an env file, that no source before it had. NAME is for messages.
 carry_settings() {
-  for key in $(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\(LATTICE_[A-Za-z0-9_]*\)=.*/\2/p' "$1" | sort -u); do
+  for key in $(printf '%s\n' "$1" | sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\(LATTICE_[A-Za-z0-9_]*\)=.*/\2/p' | sort -u); do
     case " $carried_keys " in *" $key "*) continue ;; esac
-    carried_value="$(read_env_value "$key" "$1")"
-    if [ -z "$carried_value" ]; then
-      # Nothing to keep, or a value the shell cannot read, such as an unquoted
-      # one with a space in it.
-      grep -Eq "^[[:space:]]*(export[[:space:]]+)?$key=(''|\"\")?[[:space:]]*\$" "$1" || \
-        log "warning: cannot read $key from $1, so it is not kept; quote its value and run the installer again"
+    found="$(setting_in "$1" "$key")"
+    if [ -z "$found" ]; then
+      # Such as an unquoted value with a space in it.
+      [ "$action" != "install" ] || \
+        log "warning: cannot read $key from $2, so it is not kept; quote its value and run the installer again"
       continue
     fi
-    eval "carried_$key=\$carried_value"
+    found="${found#=}"
+    eval "carried_$key=\${found%.}"
     carried_keys="$carried_keys $key"
   done
 }
 
 # plist_settings FILE prints the LATTICE_* entries of a launchd plist as env
 # file lines, whether each key and value share a line (as this installer writes
-# them) or not (as plutil and PlistBuddy do). The node token stays out.
+# them) or not (as plutil and PlistBuddy do).
 plist_settings() {
   awk -v q="'" '
-    { text = text $0 "\n" }
+    { sub(/\r$/, ""); text = text $0 "\n" }
     END {
-      while (match(text, /<key>LATTICE_[A-Za-z0-9_]*<\/key>[ \t\r\n]*<string>/)) {
+      while (match(text, /<key>LATTICE_[A-Za-z0-9_]*<\/key>[ \t\n]*<string\/?>/)) {
         head = substr(text, RSTART, RLENGTH)
         text = substr(text, RSTART + RLENGTH)
         key = substr(head, 6, index(head, "</key>") - 6)
-        stop = index(text, "</string>")
-        if (stop == 0) exit
-        value = substr(text, 1, stop - 1)
-        text = substr(text, stop)
-        if (key == "LATTICE_NODE_TOKEN") continue
+        value = ""
+        if (head !~ /\/>$/) {
+          stop = index(text, "</string>")
+          if (stop == 0) exit 1
+          value = substr(text, 1, stop - 1)
+          text = substr(text, stop)
+        }
         gsub(/&lt;/, "<", value)
         gsub(/&gt;/, ">", value)
         gsub(/&quot;/, "\"", value)
@@ -306,74 +313,125 @@ plist_settings() {
 }
 
 # load_plist_settings carries the settings of an installed launchd service.
-# launchd reads the plist and not the env file, so the plist goes first.
+# launchd reads the plist and not the env file, so the plist is the source of
+# every setting it has, the server and the node's identity included.
 load_plist_settings() {
   [ "$os" = "darwin" ] && [ -f "$plist_path" ] || return 0
   if [ "$(head -c 6 "$plist_path")" = "bplist" ]; then
     die "$plist_path is a binary plist; run plutil -convert xml1 on it so its settings can be kept"
   fi
-  plist_env="$(mktemp "${TMPDIR:-/tmp}/lattice-agent-plist.XXXXXX")" || die "cannot create a temporary file"
-  if ! plist_settings "$plist_path" >"$plist_env"; then
-    rm -f "$plist_env"
-    die "cannot read the settings in $plist_path"
-  fi
+  plist_text="$(plist_settings "$plist_path")" || die "cannot read the settings in $plist_path"
   log "loading existing settings -> $plist_path"
-  carry_settings "$plist_env"
-  rm -f "$plist_env"
+  carry_settings "$plist_text" "$plist_path"
 }
 
+# load_env_settings FILE carries the settings of an env file that the plist
+# does not have. On Linux and FreeBSD there is no plist and it has them all.
+load_env_settings() {
+  env_text="$(awk '{ sub(/\r$/, ""); print }' "$1")" || die "cannot read $1"
+  log "loading existing credentials/config -> $1"
+  differs=""
+  for key in LATTICE_NODE_ID LATTICE_NODE_TOKEN; do
+    eval "in_plist=\${carried_$key:-}"
+    in_env="$(setting_in "$env_text" "$key")"
+    in_env="${in_env#=}"
+    in_env="${in_env%.}"
+    if [ -n "$in_plist" ] && [ -n "$in_env" ] && [ "$in_plist" != "$in_env" ]; then differs="$differs $key"; fi
+  done
+  if [ -n "$differs" ] && { [ -z "$input_node_id" ] || [ -z "$token" ]; }; then
+    die "${differs# } differs between $plist_path and $1; correct or remove the stale file, or give this run both LATTICE_NODE_ID and LATTICE_NODE_TOKEN"
+  fi
+  from_plist="$carried_keys"
+  carry_settings "$env_text" "$1"
+  [ -n "$from_plist" ] || return 0
+  only_env=""
+  for key in $carried_keys; do
+    case " $from_plist " in *" $key "*) ;; *) only_env="$only_env $key" ;; esac
+  done
+  [ -z "$only_env" ] || log "kept from $1, not in the plist:$only_env"
+}
+
+# Settings with a line of their own in the env file and plist written below.
+known_keys="
+LATTICE_AGENT_RUN_USER LATTICE_AGENT_RUN_GROUP LATTICE_AGENT_CREATE_USER
+LATTICE_AGENT_ALLOW_EXEC LATTICE_AGENT_ALLOW_ROOT_EXEC LATTICE_NO_EXEC LATTICE_NO_BEACON LATTICE_NO_PREFETCH
+LATTICE_TASK_CGROUP_ROOT LATTICE_TASK_CGROUP_MEMORY_MAX
+LATTICE_TASK_CGROUP_PIDS_MAX LATTICE_TASK_CGROUP_CPU_MAX
+LATTICE_TASK_WORK_ROOT LATTICE_TASK_OUTBOX_DIR LATTICE_LINECHAIN_TXN_DIR
+LATTICE_AGENT_ALLOW_TERMINAL LATTICE_TERMINAL_TRANSPORT LATTICE_IP_MODE
+LATTICE_IP_RESOLVERS LATTICE_IP_SCRIPT LATTICE_PUBLIC_IP LATTICE_PUBLIC_IP6
+LATTICE_SSH_ALERTS LATTICE_LOG_PATH_ALLOW LATTICE_NO_LOG_TAIL LATTICE_SINGBOX_DISCOVER LATTICE_SINGBOX_BIN
+LATTICE_PROXY_USAGE_FILE LATTICE_PROXY_USAGE_URL LATTICE_PROXY_USAGE_XRAY_API
+LATTICE_PROXY_USAGE_XRAY_BIN LATTICE_PROXY_USAGE_XRAY_PATTERN
+LATTICE_FALLBACK_SERVERS LATTICE_WG_RERESOLVE_INTERVAL
+LATTICE_LEVEL LATTICE_ACCEPT_PUSHED_FALLBACKS
+"
+
+adopt_home() {
+  if [ -z "$given_home" ] && [ -n "${carried_LATTICE_HOME:-}" ]; then LATTICE_HOME="$carried_LATTICE_HOME"; fi
+}
+
+# load_existing_config settles every setting: a value given to this run, then
+# the one of the existing install, then the default. A variable that is empty
+# in this run counts as not given.
 load_existing_config() {
   [ "$action" != "install" ] || load_plist_settings
-  existing_env=""
+  adopt_home
+  [ -n "$env_path" ] || env_path="$LATTICE_HOME/lattice-agent.env"
   for candidate in "$env_path" "$LATTICE_HOME/lattice-agent.env" "/opt/lattice/node-agent/agent.env" "/etc/lattice/agent.env"; do
     [ -f "$candidate" ] || continue
-    existing_env="$candidate"
+    load_env_settings "$candidate"
     break
   done
-  [ -z "$existing_env" ] || load_existing_env
+  adopt_home
+  [ -n "$bin_path" ] || bin_path="$LATTICE_HOME/lattice-agent"
 
-  for key in \
-    LATTICE_AGENT_RUN_USER LATTICE_AGENT_RUN_GROUP LATTICE_AGENT_CREATE_USER \
-    LATTICE_AGENT_ALLOW_EXEC LATTICE_AGENT_ALLOW_ROOT_EXEC LATTICE_NO_EXEC LATTICE_NO_BEACON LATTICE_NO_PREFETCH \
-    LATTICE_TASK_CGROUP_ROOT LATTICE_TASK_CGROUP_MEMORY_MAX \
-    LATTICE_TASK_CGROUP_PIDS_MAX LATTICE_TASK_CGROUP_CPU_MAX \
-    LATTICE_TASK_WORK_ROOT LATTICE_TASK_OUTBOX_DIR LATTICE_LINECHAIN_TXN_DIR \
-    LATTICE_AGENT_ALLOW_TERMINAL LATTICE_TERMINAL_TRANSPORT LATTICE_IP_MODE \
-    LATTICE_IP_RESOLVERS LATTICE_IP_SCRIPT LATTICE_PUBLIC_IP LATTICE_PUBLIC_IP6 \
-    LATTICE_SSH_ALERTS LATTICE_LOG_PATH_ALLOW LATTICE_NO_LOG_TAIL LATTICE_SINGBOX_DISCOVER LATTICE_SINGBOX_BIN \
-    LATTICE_PROXY_USAGE_FILE LATTICE_PROXY_USAGE_URL LATTICE_PROXY_USAGE_XRAY_API \
-    LATTICE_PROXY_USAGE_XRAY_BIN LATTICE_PROXY_USAGE_XRAY_PATTERN \
-    LATTICE_FALLBACK_SERVERS LATTICE_WG_RERESOLVE_INTERVAL \
-    LATTICE_LEVEL LATTICE_ACCEPT_PUSHED_FALLBACKS
-  do
-    eval "current=\${$key:-}"
-    [ -z "$current" ] || continue
-    eval "existing_value=\${carried_$key:-}"
-    if [ -z "$existing_value" ] && [ -n "$existing_env" ]; then
-      existing_value="$(read_env_value "$key" "$existing_env")"
-    fi
-    [ -n "$existing_value" ] || continue
-    export "$key=$existing_value"
-  done
-}
-
-load_existing_env() {
-  existing_server="$(read_env_value LATTICE_SERVER "$existing_env")"
-  existing_node_id="$(read_env_value LATTICE_NODE_ID "$existing_env")"
-  existing_token="$(read_env_value LATTICE_NODE_TOKEN "$existing_env")"
-  log "loading existing credentials/config -> $existing_env"
-
-  [ -n "$server" ] || server="$existing_server"
-  [ -n "$node_id" ] || node_id="$existing_node_id"
+  existing_node_id="${carried_LATTICE_NODE_ID:-}"
+  existing_token="${carried_LATTICE_NODE_TOKEN:-}"
   if [ -n "$input_node_id" ] && [ -n "$existing_node_id" ] && [ "$input_node_id" != "$existing_node_id" ] && [ -n "$existing_token" ]; then
     if [ -z "$token" ] || [ "$token" = "$existing_token" ]; then
       die "existing token belongs to node $existing_node_id but this command targets $input_node_id; use the correct node reconfigure command or provide a matching LATTICE_NODE_TOKEN"
     fi
   fi
-  if [ -z "$token" ] && [ -n "$existing_token" ]; then
-    token="$existing_token"
-  fi
-  [ "$action" != "install" ] || carry_settings "$existing_env"
+  [ -n "$server" ] || server="${carried_LATTICE_SERVER:-}"
+  [ -n "$node_id" ] || node_id="$existing_node_id"
+  [ -n "$token" ] || token="$existing_token"
+
+  for key in $known_keys; do
+    eval "current=\${$key:-}"
+    [ -z "$current" ] || continue
+    case " $carried_keys " in
+      *" $key "*) eval "export $key=\"\$carried_$key\"" ;;
+      *) unset "$key" ;; # so that ${KEY-default} below tells empty from absent
+    esac
+  done
+
+  # The installer needs both directories, so an empty path means the default.
+  state_dir="${LATTICE_AGENT_STATE:-${LATTICE_LOG_STATE_DIR:-${carried_LATTICE_LOG_STATE_DIR:-}}}"
+  [ -n "$state_dir" ] || state_dir="${default_state_dir:-$LATTICE_HOME/state}"
+  linechain_txn_dir="${LATTICE_LINECHAIN_TXN_DIR:-$state_dir/linechain-txn}"
+}
+
+# refuse_line_break KEY VALUE. Neither the env file nor the unit can hold such
+# a value on its one line. The message leaves the value out: it may be secret.
+refuse_line_break() {
+  case "$2" in
+    *"$nl"*|*"$cr"*) die "$1 has a line break in its value, which cannot be kept; put it on one line, or in a file the setting names, and run the installer again" ;;
+  esac
+}
+
+refuse_line_breaks() {
+  refuse_line_break LATTICE_SERVER "$server"
+  refuse_line_break LATTICE_NODE_ID "$node_id"
+  refuse_line_break LATTICE_NODE_TOKEN "$token"
+  refuse_line_break LATTICE_HOME "$LATTICE_HOME"
+  refuse_line_break LATTICE_AGENT_BIN "$bin_path"
+  refuse_line_break LATTICE_AGENT_ENV "$env_path"
+  refuse_line_break LATTICE_LOG_STATE_DIR "$state_dir"
+  for key in $known_keys $carried_keys; do
+    case "$key" in LATTICE_SERVER|LATTICE_NODE_ID|LATTICE_NODE_TOKEN|LATTICE_HOME|LATTICE_LOG_STATE_DIR) continue ;; esac
+    eval "refuse_line_break $key \"\${$key:-\${carried_$key:-}}\""
+  done
 }
 
 detect_systemd_install
@@ -383,7 +441,7 @@ procd_path="/etc/init.d/${service_name}"
 load_existing_config
 run_user="${LATTICE_AGENT_RUN_USER:-$run_user}"
 run_group="${LATTICE_AGENT_RUN_GROUP:-$run_group}"
-create_run_user="${LATTICE_AGENT_CREATE_USER:-$create_run_user}"
+create_run_user="${LATTICE_AGENT_CREATE_USER-$create_run_user}"
 
 validate_account_name() {
   name="$1"
@@ -477,45 +535,72 @@ apply_service_identity_permissions() {
   chmod 0700 "$linechain_txn_dir" 2>/dev/null || true
 }
 
-prepare_linechain_txn_dir() {
-  case "$linechain_txn_dir" in
-    /|/bin|/boot|/dev|/etc|/lib|/lib32|/lib64|/proc|/root|/sbin|/sys|/usr|/var)
-      die "LATTICE_LINECHAIN_TXN_DIR must not be a filesystem or system root: $linechain_txn_dir" ;;
+# The check_ functions change nothing and run before the download. The
+# prepare_ functions run once the new binary is verified.
+refuse_system_dir() {
+  case "${2%/}/" in
+    /|/bin/|/boot/|/dev/|/etc/|/lib/|/lib32/|/lib64/|/proc/|/root/|/sbin/|/sys/|/usr/|/var/)
+      die "$1 must not be a filesystem or system root: $2" ;;
     /*) ;;
-    *) die "LATTICE_LINECHAIN_TXN_DIR must be an absolute path" ;;
+    *) die "$1 must be an absolute path" ;;
   esac
+}
+
+check_directories() {
+  refuse_system_dir LATTICE_HOME "$LATTICE_HOME"
+  if [ -d "$LATTICE_HOME" ] && [ ! -w "$LATTICE_HOME" ]; then die "$LATTICE_HOME is not writable"; fi
+  refuse_system_dir LATTICE_LOG_STATE_DIR "$state_dir"
+  if [ -n "${LATTICE_TASK_WORK_ROOT:-}" ]; then
+    case "$LATTICE_TASK_WORK_ROOT" in
+      /*) ;;
+      *) die "LATTICE_TASK_WORK_ROOT must be an absolute path" ;;
+    esac
+  fi
+  check_task_outbox_root
+  check_linechain_txn_dir
+}
+
+prepare_directories() {
+  if [ ! -d "$LATTICE_HOME" ]; then
+    log "creating $LATTICE_HOME ..."
+    mkdir -p "$LATTICE_HOME" || die "cannot create $LATTICE_HOME (insufficient permissions?)"
+  fi
+  [ -w "$LATTICE_HOME" ] || die "$LATTICE_HOME is not writable"
+  mkdir -p "$state_dir" || die "cannot create $state_dir"
+  prepare_task_work_root
+  prepare_task_outbox_root
+  prepare_linechain_txn_dir
+  chmod 0750 "$LATTICE_HOME" 2>/dev/null || true
+  apply_service_identity_permissions
+}
+
+check_linechain_txn_dir() {
+  refuse_system_dir LATTICE_LINECHAIN_TXN_DIR "$linechain_txn_dir"
   [ ! -L "$linechain_txn_dir" ] || die "LATTICE_LINECHAIN_TXN_DIR must not be a symlink: $linechain_txn_dir"
   if [ -e "$linechain_txn_dir" ] && [ ! -d "$linechain_txn_dir" ]; then
     die "LATTICE_LINECHAIN_TXN_DIR must be a directory: $linechain_txn_dir"
   fi
+}
+
+prepare_linechain_txn_dir() {
   mkdir -p "$linechain_txn_dir" || die "cannot create LATTICE_LINECHAIN_TXN_DIR=$linechain_txn_dir"
   chmod 0700 "$linechain_txn_dir" 2>/dev/null || true
 }
 
 prepare_task_work_root() {
   [ -n "${LATTICE_TASK_WORK_ROOT:-}" ] || return 0
-  case "$LATTICE_TASK_WORK_ROOT" in
-    /*) ;;
-    *) die "LATTICE_TASK_WORK_ROOT must be an absolute path" ;;
-  esac
   mkdir -p "$LATTICE_TASK_WORK_ROOT" || die "cannot create LATTICE_TASK_WORK_ROOT=$LATTICE_TASK_WORK_ROOT"
   chmod 0700 "$LATTICE_TASK_WORK_ROOT" 2>/dev/null || true
 }
 
-prepare_task_outbox_root() {
-  task_outbox_leaf=""
+task_outbox_leaf=""
+check_task_outbox_root() {
   [ -n "${LATTICE_TASK_OUTBOX_DIR:-}" ] || return 0
-  case "$LATTICE_TASK_OUTBOX_DIR" in
-    /|/bin|/boot|/dev|/etc|/lib|/lib32|/lib64|/proc|/root|/sbin|/sys|/usr|/var)
-      die "LATTICE_TASK_OUTBOX_DIR must not be a filesystem or system root: $LATTICE_TASK_OUTBOX_DIR" ;;
-    /*) ;;
-    *) die "LATTICE_TASK_OUTBOX_DIR must be an absolute path" ;;
-  esac
+  refuse_system_dir LATTICE_TASK_OUTBOX_DIR "$LATTICE_TASK_OUTBOX_DIR"
   [ ! -L "$LATTICE_TASK_OUTBOX_DIR" ] || die "LATTICE_TASK_OUTBOX_DIR must not traverse symlinks: $LATTICE_TASK_OUTBOX_DIR"
   if [ -e "$LATTICE_TASK_OUTBOX_DIR" ] && [ ! -d "$LATTICE_TASK_OUTBOX_DIR" ]; then
     die "LATTICE_TASK_OUTBOX_DIR must be a directory: $LATTICE_TASK_OUTBOX_DIR"
   fi
-  mkdir -p "$LATTICE_TASK_OUTBOX_DIR" || die "cannot create LATTICE_TASK_OUTBOX_DIR=$LATTICE_TASK_OUTBOX_DIR"
   current="$LATTICE_TASK_OUTBOX_DIR"
   while [ "$current" != "/" ]; do
     if [ -L "$current" ]; then
@@ -525,6 +610,11 @@ prepare_task_outbox_root() {
     current="${current%/*}"
     [ -n "$current" ] || current="/"
   done
+  task_outbox_leaf="$LATTICE_TASK_OUTBOX_DIR/task-outbox"
+  if [ -e "$task_outbox_leaf" ] || [ -L "$task_outbox_leaf" ]; then
+    [ ! -L "$task_outbox_leaf" ] && [ -d "$task_outbox_leaf" ] || die "task outbox leaf must be a real directory: $task_outbox_leaf"
+  fi
+  [ -d "$LATTICE_TASK_OUTBOX_DIR" ] || return 0
   case "$LATTICE_TASK_OUTBOX_DIR/" in
     "$LATTICE_HOME/"*|"$state_dir/"*) ;;
     *)
@@ -533,12 +623,13 @@ prepare_task_outbox_root() {
         die "external LATTICE_TASK_OUTBOX_DIR must be root-owned and not group/world writable: $LATTICE_TASK_OUTBOX_DIR"
       ;;
   esac
-  task_outbox_leaf="$LATTICE_TASK_OUTBOX_DIR/task-outbox"
-  if [ -e "$task_outbox_leaf" ] || [ -L "$task_outbox_leaf" ]; then
-    [ ! -L "$task_outbox_leaf" ] && [ -d "$task_outbox_leaf" ] || die "task outbox leaf must be a real directory: $task_outbox_leaf"
-  else
-    mkdir "$task_outbox_leaf" || die "cannot create task outbox leaf=$task_outbox_leaf"
-  fi
+}
+
+prepare_task_outbox_root() {
+  [ -n "${LATTICE_TASK_OUTBOX_DIR:-}" ] || return 0
+  mkdir -p "$LATTICE_TASK_OUTBOX_DIR" || die "cannot create LATTICE_TASK_OUTBOX_DIR=$LATTICE_TASK_OUTBOX_DIR"
+  check_task_outbox_root # again, now that it exists
+  [ -d "$task_outbox_leaf" ] || mkdir "$task_outbox_leaf" || die "cannot create task outbox leaf=$task_outbox_leaf"
   chmod 0700 "$task_outbox_leaf" || die "cannot secure task outbox leaf=$task_outbox_leaf"
 }
 
@@ -622,11 +713,13 @@ fi
 if [ -z "$server" ] || [ -z "$node_id" ] || [ -z "$token" ]; then
   die "set LATTICE_SERVER, LATTICE_NODE_ID, and LATTICE_NODE_TOKEN (copy the enroll command from the dashboard)"
 fi
+refuse_line_breaks
 # The agent refuses to start on any other value.
 case "${LATTICE_LEVEL:-open}" in
   open|observe|private) ;;
   *) die "LATTICE_LEVEL must be open, observe or private: $LATTICE_LEVEL" ;;
 esac
+check_directories
 
 # ---- install: download sources and expected digests ------------------------
 # The control plane renders two optional variables into the enrollment
@@ -810,20 +903,7 @@ kind="$(svc_kind)"
 if [ -n "$run_user" ] && [ "$kind" != "systemd" ]; then
   die "LATTICE_AGENT_RUN_USER is supported only for systemd installs"
 fi
-prepare_service_identity
-
-# ---- base dir under /opt/lattice -------------------------------------------
-if [ ! -d "$LATTICE_HOME" ]; then
-  log "creating $LATTICE_HOME ..."
-  mkdir -p "$LATTICE_HOME" || die "cannot create $LATTICE_HOME (insufficient permissions?)"
-fi
-[ -w "$LATTICE_HOME" ] || die "$LATTICE_HOME is not writable"
-mkdir -p "$state_dir"
-prepare_task_work_root
-prepare_task_outbox_root
-prepare_linechain_txn_dir
-chmod 0750 "$LATTICE_HOME" 2>/dev/null || true
-apply_service_identity_permissions
+[ -z "$run_user" ] || validate_account_name "$run_user" "LATTICE_AGENT_RUN_USER"
 
 # ---- download + verify + install binary ------------------------------------
 tmp_dir="$(mktemp -d)"
@@ -908,6 +988,10 @@ if [ "$fetch_ok" != 1 ]; then
 fi
 ok "checksum verified (sha256 $expected_sha)"
 
+# The binary is verified: from here on the install may change.
+prepare_service_identity
+prepare_directories
+
 # Upgrade in place: stop a running instance before replacing the binary.
 svc_stop
 install_binary "$tmp_dir/$artifact" "$bin_path"
@@ -933,30 +1017,30 @@ LATTICE_LOG_STATE_DIR=$(quote_env "$state_dir")
 LATTICE_AGENT_RUN_USER=$(quote_env "$run_user")
 LATTICE_AGENT_RUN_GROUP=$(quote_env "$run_group")
 LATTICE_AGENT_CREATE_USER=$(quote_env "$create_run_user")
-LATTICE_AGENT_ALLOW_EXEC=$(quote_env "${LATTICE_AGENT_ALLOW_EXEC:-0}")
-LATTICE_AGENT_ALLOW_ROOT_EXEC=$(quote_env "${LATTICE_AGENT_ALLOW_ROOT_EXEC:-0}")
-LATTICE_NO_EXEC=$(quote_env "${LATTICE_NO_EXEC:-0}")
-LATTICE_NO_BEACON=$(quote_env "${LATTICE_NO_BEACON:-0}")
-LATTICE_NO_PREFETCH=$(quote_env "${LATTICE_NO_PREFETCH:-0}")
+LATTICE_AGENT_ALLOW_EXEC=$(quote_env "${LATTICE_AGENT_ALLOW_EXEC-0}")
+LATTICE_AGENT_ALLOW_ROOT_EXEC=$(quote_env "${LATTICE_AGENT_ALLOW_ROOT_EXEC-0}")
+LATTICE_NO_EXEC=$(quote_env "${LATTICE_NO_EXEC-0}")
+LATTICE_NO_BEACON=$(quote_env "${LATTICE_NO_BEACON-0}")
+LATTICE_NO_PREFETCH=$(quote_env "${LATTICE_NO_PREFETCH-0}")
 LATTICE_TASK_CGROUP_ROOT=$(quote_env "${LATTICE_TASK_CGROUP_ROOT:-}")
-LATTICE_TASK_CGROUP_MEMORY_MAX=$(quote_env "${LATTICE_TASK_CGROUP_MEMORY_MAX:-536870912}")
-LATTICE_TASK_CGROUP_PIDS_MAX=$(quote_env "${LATTICE_TASK_CGROUP_PIDS_MAX:-64}")
-LATTICE_TASK_CGROUP_CPU_MAX=$(quote_env "${LATTICE_TASK_CGROUP_CPU_MAX:-100000 100000}")
+LATTICE_TASK_CGROUP_MEMORY_MAX=$(quote_env "${LATTICE_TASK_CGROUP_MEMORY_MAX-536870912}")
+LATTICE_TASK_CGROUP_PIDS_MAX=$(quote_env "${LATTICE_TASK_CGROUP_PIDS_MAX-64}")
+LATTICE_TASK_CGROUP_CPU_MAX=$(quote_env "${LATTICE_TASK_CGROUP_CPU_MAX-100000 100000}")
 LATTICE_TASK_WORK_ROOT=$(quote_env "${LATTICE_TASK_WORK_ROOT:-}")
 LATTICE_TASK_OUTBOX_DIR=$(quote_env "${LATTICE_TASK_OUTBOX_DIR:-}")
 LATTICE_LINECHAIN_TXN_DIR=$(quote_env "$linechain_txn_dir")
-LATTICE_AGENT_ALLOW_TERMINAL=$(quote_env "${LATTICE_AGENT_ALLOW_TERMINAL:-0}")
-LATTICE_TERMINAL_TRANSPORT=$(quote_env "${LATTICE_TERMINAL_TRANSPORT:-poll}")
-LATTICE_IP_MODE=$(quote_env "${LATTICE_IP_MODE:-auto}")
+LATTICE_AGENT_ALLOW_TERMINAL=$(quote_env "${LATTICE_AGENT_ALLOW_TERMINAL-0}")
+LATTICE_TERMINAL_TRANSPORT=$(quote_env "${LATTICE_TERMINAL_TRANSPORT-poll}")
+LATTICE_IP_MODE=$(quote_env "${LATTICE_IP_MODE-auto}")
 LATTICE_IP_RESOLVERS=$(quote_env "${LATTICE_IP_RESOLVERS:-}")
 LATTICE_IP_SCRIPT=$(quote_env "${LATTICE_IP_SCRIPT:-}")
 LATTICE_PUBLIC_IP=$(quote_env "${LATTICE_PUBLIC_IP:-}")
 LATTICE_PUBLIC_IP6=$(quote_env "${LATTICE_PUBLIC_IP6:-}")
-LATTICE_SSH_ALERTS=$(quote_env "${LATTICE_SSH_ALERTS:-0}")
+LATTICE_SSH_ALERTS=$(quote_env "${LATTICE_SSH_ALERTS-0}")
 LATTICE_LOG_PATH_ALLOW=$(quote_env "${LATTICE_LOG_PATH_ALLOW:-}")
-LATTICE_NO_LOG_TAIL=$(quote_env "${LATTICE_NO_LOG_TAIL:-0}")
-LATTICE_SINGBOX_DISCOVER=$(quote_env "${LATTICE_SINGBOX_DISCOVER:-0}")
-LATTICE_SINGBOX_BIN=$(quote_env "${LATTICE_SINGBOX_BIN:-sb}")
+LATTICE_NO_LOG_TAIL=$(quote_env "${LATTICE_NO_LOG_TAIL-0}")
+LATTICE_SINGBOX_DISCOVER=$(quote_env "${LATTICE_SINGBOX_DISCOVER-0}")
+LATTICE_SINGBOX_BIN=$(quote_env "${LATTICE_SINGBOX_BIN-sb}")
 LATTICE_PROXY_USAGE_FILE=$(quote_env "${LATTICE_PROXY_USAGE_FILE:-}")
 LATTICE_PROXY_USAGE_URL=$(quote_env "${LATTICE_PROXY_USAGE_URL:-}")
 LATTICE_PROXY_USAGE_XRAY_API=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_API:-}")
@@ -964,8 +1048,8 @@ LATTICE_PROXY_USAGE_XRAY_BIN=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_BIN:-}")
 LATTICE_PROXY_USAGE_XRAY_PATTERN=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}")
 LATTICE_FALLBACK_SERVERS=$(quote_env "${LATTICE_FALLBACK_SERVERS:-}")
 LATTICE_WG_RERESOLVE_INTERVAL=$(quote_env "${LATTICE_WG_RERESOLVE_INTERVAL:-}")
-LATTICE_LEVEL=$(quote_env "${LATTICE_LEVEL:-open}")
-LATTICE_ACCEPT_PUSHED_FALLBACKS=$(quote_env "${LATTICE_ACCEPT_PUSHED_FALLBACKS:-0}")
+LATTICE_LEVEL=$(quote_env "${LATTICE_LEVEL-open}")
+LATTICE_ACCEPT_PUSHED_FALLBACKS=$(quote_env "${LATTICE_ACCEPT_PUSHED_FALLBACKS-0}")
 EOF
 # Every other LATTICE_* setting of the existing install, as it was. A value
 # given to this run wins, as it does for the settings above.
@@ -1112,30 +1196,30 @@ EOF
     <key>LATTICE_NODE_ID</key><string>$(xml_escape "$node_id")</string>
     <key>LATTICE_NODE_TOKEN</key><string>$(xml_escape "$token")</string>
     <key>LATTICE_LOG_STATE_DIR</key><string>$(xml_escape "$state_dir")</string>
-    <key>LATTICE_AGENT_ALLOW_EXEC</key><string>$(xml_escape "${LATTICE_AGENT_ALLOW_EXEC:-0}")</string>
-    <key>LATTICE_AGENT_ALLOW_ROOT_EXEC</key><string>$(xml_escape "${LATTICE_AGENT_ALLOW_ROOT_EXEC:-0}")</string>
-    <key>LATTICE_NO_EXEC</key><string>$(xml_escape "${LATTICE_NO_EXEC:-0}")</string>
-    <key>LATTICE_NO_BEACON</key><string>$(xml_escape "${LATTICE_NO_BEACON:-0}")</string>
-    <key>LATTICE_NO_PREFETCH</key><string>$(xml_escape "${LATTICE_NO_PREFETCH:-0}")</string>
+    <key>LATTICE_AGENT_ALLOW_EXEC</key><string>$(xml_escape "${LATTICE_AGENT_ALLOW_EXEC-0}")</string>
+    <key>LATTICE_AGENT_ALLOW_ROOT_EXEC</key><string>$(xml_escape "${LATTICE_AGENT_ALLOW_ROOT_EXEC-0}")</string>
+    <key>LATTICE_NO_EXEC</key><string>$(xml_escape "${LATTICE_NO_EXEC-0}")</string>
+    <key>LATTICE_NO_BEACON</key><string>$(xml_escape "${LATTICE_NO_BEACON-0}")</string>
+    <key>LATTICE_NO_PREFETCH</key><string>$(xml_escape "${LATTICE_NO_PREFETCH-0}")</string>
     <key>LATTICE_TASK_CGROUP_ROOT</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_ROOT:-}")</string>
-    <key>LATTICE_TASK_CGROUP_MEMORY_MAX</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_MEMORY_MAX:-536870912}")</string>
-    <key>LATTICE_TASK_CGROUP_PIDS_MAX</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_PIDS_MAX:-64}")</string>
-    <key>LATTICE_TASK_CGROUP_CPU_MAX</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_CPU_MAX:-100000 100000}")</string>
+    <key>LATTICE_TASK_CGROUP_MEMORY_MAX</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_MEMORY_MAX-536870912}")</string>
+    <key>LATTICE_TASK_CGROUP_PIDS_MAX</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_PIDS_MAX-64}")</string>
+    <key>LATTICE_TASK_CGROUP_CPU_MAX</key><string>$(xml_escape "${LATTICE_TASK_CGROUP_CPU_MAX-100000 100000}")</string>
     <key>LATTICE_TASK_WORK_ROOT</key><string>$(xml_escape "${LATTICE_TASK_WORK_ROOT:-}")</string>
     <key>LATTICE_TASK_OUTBOX_DIR</key><string>$(xml_escape "${LATTICE_TASK_OUTBOX_DIR:-}")</string>
     <key>LATTICE_LINECHAIN_TXN_DIR</key><string>$(xml_escape "$linechain_txn_dir")</string>
-    <key>LATTICE_AGENT_ALLOW_TERMINAL</key><string>$(xml_escape "${LATTICE_AGENT_ALLOW_TERMINAL:-0}")</string>
-    <key>LATTICE_TERMINAL_TRANSPORT</key><string>$(xml_escape "${LATTICE_TERMINAL_TRANSPORT:-poll}")</string>
-    <key>LATTICE_IP_MODE</key><string>$(xml_escape "${LATTICE_IP_MODE:-auto}")</string>
+    <key>LATTICE_AGENT_ALLOW_TERMINAL</key><string>$(xml_escape "${LATTICE_AGENT_ALLOW_TERMINAL-0}")</string>
+    <key>LATTICE_TERMINAL_TRANSPORT</key><string>$(xml_escape "${LATTICE_TERMINAL_TRANSPORT-poll}")</string>
+    <key>LATTICE_IP_MODE</key><string>$(xml_escape "${LATTICE_IP_MODE-auto}")</string>
     <key>LATTICE_IP_RESOLVERS</key><string>$(xml_escape "${LATTICE_IP_RESOLVERS:-}")</string>
     <key>LATTICE_IP_SCRIPT</key><string>$(xml_escape "${LATTICE_IP_SCRIPT:-}")</string>
     <key>LATTICE_PUBLIC_IP</key><string>$(xml_escape "${LATTICE_PUBLIC_IP:-}")</string>
     <key>LATTICE_PUBLIC_IP6</key><string>$(xml_escape "${LATTICE_PUBLIC_IP6:-}")</string>
-    <key>LATTICE_SSH_ALERTS</key><string>$(xml_escape "${LATTICE_SSH_ALERTS:-0}")</string>
+    <key>LATTICE_SSH_ALERTS</key><string>$(xml_escape "${LATTICE_SSH_ALERTS-0}")</string>
     <key>LATTICE_LOG_PATH_ALLOW</key><string>$(xml_escape "${LATTICE_LOG_PATH_ALLOW:-}")</string>
-    <key>LATTICE_NO_LOG_TAIL</key><string>$(xml_escape "${LATTICE_NO_LOG_TAIL:-0}")</string>
-    <key>LATTICE_SINGBOX_DISCOVER</key><string>$(xml_escape "${LATTICE_SINGBOX_DISCOVER:-0}")</string>
-    <key>LATTICE_SINGBOX_BIN</key><string>$(xml_escape "${LATTICE_SINGBOX_BIN:-sb}")</string>
+    <key>LATTICE_NO_LOG_TAIL</key><string>$(xml_escape "${LATTICE_NO_LOG_TAIL-0}")</string>
+    <key>LATTICE_SINGBOX_DISCOVER</key><string>$(xml_escape "${LATTICE_SINGBOX_DISCOVER-0}")</string>
+    <key>LATTICE_SINGBOX_BIN</key><string>$(xml_escape "${LATTICE_SINGBOX_BIN-sb}")</string>
     <key>LATTICE_PROXY_USAGE_FILE</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_FILE:-}")</string>
     <key>LATTICE_PROXY_USAGE_URL</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_URL:-}")</string>
     <key>LATTICE_PROXY_USAGE_XRAY_API</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_XRAY_API:-}")</string>
@@ -1143,8 +1227,8 @@ EOF
     <key>LATTICE_PROXY_USAGE_XRAY_PATTERN</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}")</string>
     <key>LATTICE_FALLBACK_SERVERS</key><string>$(xml_escape "${LATTICE_FALLBACK_SERVERS:-}")</string>
     <key>LATTICE_WG_RERESOLVE_INTERVAL</key><string>$(xml_escape "${LATTICE_WG_RERESOLVE_INTERVAL:-}")</string>
-    <key>LATTICE_LEVEL</key><string>$(xml_escape "${LATTICE_LEVEL:-open}")</string>
-    <key>LATTICE_ACCEPT_PUSHED_FALLBACKS</key><string>$(xml_escape "${LATTICE_ACCEPT_PUSHED_FALLBACKS:-0}")</string>
+    <key>LATTICE_LEVEL</key><string>$(xml_escape "${LATTICE_LEVEL-open}")</string>
+    <key>LATTICE_ACCEPT_PUSHED_FALLBACKS</key><string>$(xml_escape "${LATTICE_ACCEPT_PUSHED_FALLBACKS-0}")</string>
 $(kept_plist_entries)
   </dict>
   <key>RunAtLoad</key><true/>

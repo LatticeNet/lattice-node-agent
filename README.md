@@ -377,8 +377,22 @@ hand (on macOS into the `EnvironmentVariables` of
 wins over the env file on a later run) and restart the agent. launchd reads a
 changed plist only after `launchctl bootout system <plist>` and
 `launchctl bootstrap system <plist>`; `--restart` does not reload it. A value
-given to the installer wins over the existing one. A line the installer cannot read is
-named in a warning.
+given to the installer wins over the existing one, and the default comes last.
+That holds for the state and transaction directories too
+(`LATTICE_LOG_STATE_DIR`, `LATTICE_LINECHAIN_TXN_DIR`) and for `LATTICE_HOME`.
+A variable that is empty in the installer's environment counts as not given.
+Give a setting the installer does not know, such as `LATTICE_REPORT_FACTS`,
+only when you run it as root: the restart through `sudo` does not hand it over.
+
+An empty setting stays empty, and line endings of another system are removed.
+The installer refuses the following before it changes or downloads anything:
+
+- a value with a line break in it, naming the setting and not its value;
+- on macOS, a node ID or token that differs between the plist and the env file,
+  unless the run gives both `LATTICE_NODE_ID` and `LATTICE_NODE_TOKEN`.
+
+Owners, modes and directories change only after the new binary is verified. A
+line the installer cannot read is named in a warning.
 
 `LATTICE_HOME` (default `/opt/lattice`) belongs to root with mode 0750 after
 every run, unless `LATTICE_AGENT_RUN_USER` is set.
@@ -439,6 +453,20 @@ missing checksum manifest aborts the install before the binary is written.
   it across restarts, and forgets it when the server sends an empty one.
   Without the variable the server's list is ignored, and a stored one is
   renamed to `fallback-servers.json.ignored` at start and never read.
+  A previous version of the agent reads only `fallback-servers.json`. When you
+  go back to one, stop the agent, put the previous binary in place, rename the
+  file in the state directory, and only then start it, because the newer
+  version would move the file aside again:
+
+  ```sh
+  systemctl stop lattice-agent
+  # put the previous binary at /opt/lattice/lattice-agent here
+  mv /opt/lattice/state/fallback-servers.json.ignored /opt/lattice/state/fallback-servers.json
+  systemctl start lattice-agent
+  ```
+
+  The update guard, which restores the previous binary by itself, does not
+  rename the file.
 - `LATTICE_AGENT_RUN_USER` / `LATTICE_AGENT_RUN_GROUP` configure an optional
   non-root systemd service identity during install or reconfigure.
 - `LATTICE_AGENT_ALLOW_TERMINAL=1` enables audited browser terminal sessions.
