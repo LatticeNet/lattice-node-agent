@@ -288,6 +288,7 @@ carry_settings() {
     found="$(setting_in "$1" "$key")"
     if [ -z "$found" ]; then
       # Such as an unquoted value with a space in it.
+      if [ "$action$key$given_level" = installLATTICE_LEVEL ]; then unsure_level "$2"; fi
       [ "$action" != "install" ] || \
         log "warning: cannot read $key from $2, so it is not kept; quote its value and run the installer again"
       continue
@@ -296,6 +297,8 @@ carry_settings() {
     eval "carried_$key=\${found%.}"
     carried_keys="$carried_keys $key"
   done
+  if [ -z "$given_level" ] && printf '%s\n' "$1" | grep '^[^#;]*LATTICE_LEVEL[[:space:]]*=' | \
+    grep -Evq '^[[:space:]]*(export[[:space:]]+)?LATTICE_LEVEL='; then unsure_level "$2"; fi
   not_kept "$2" "$others"
 }
 
@@ -327,17 +330,103 @@ as_systemd() {
     { print }'
 }
 
-# unit_settings FILE prints the variables a systemd unit sets, one plain
-# assignment to a line, as env file lines.
-unit_settings() {
-  awk -v q="'" '
+# unit_lines FILE prints a unit file without comments, each continued line as one.
+unit_lines() {
+  awk '
     { sub(/\r$/, "") }
-    /^Environment=/ {
-      value = substr($0, 13)
-      if (value ~ /^"[^"\\%]*"$/) value = substr(value, 2, length(value) - 2)
-      else if (value ~ /["\\% \t]/ || index(value, q)) next
-      if (index(value, q) == 0 && match(value, /^[A-Za-z_][A-Za-z0-9_]*=/)) print substr(value, 1, RLENGTH) q substr(value, RLENGTH + 1) q
-    }' "$1"
+    /^[ \t]*[#;]/ { next }
+    /\\$/ { text = text substr($0, 1, length($0) - 1) " "; next }
+    { text = text $0; sub(/^[ \t]+/, "", text); print text; text = "" }
+    END { sub(/^[ \t]+/, "", text); if (text != "") print text }' "$1"
+}
+
+# unit_dropins prints the drop-in files of the service in the order systemd
+# reads them: by file name, where a name counts once, in the first directory
+# that has it.
+unit_dropins() {
+  names="$service_name.service"
+  rest="$service_name"
+  while :; do
+    case "$rest" in *-*) rest="${rest%-*}"; names="$names $rest-.service" ;; *) break ;; esac
+  done
+  seen="/"
+  for name in "" $names service; do
+    for dir in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+      dir="$dir/$name.d"
+      if [ -z "$name" ]; then dir="$unit_path.d"; fi
+      for file in "$dir"/*.conf; do
+        if [ ! -e "$file" ]; then continue; fi
+        case "$seen" in *"/${file##*/}/"*) continue ;; esac
+        seen="$seen${file##*/}/"
+        [ ! -f "$file" ] || printf '%s\t%s\n' "${file##*/}" "$file"
+      done
+    done
+  done | LC_ALL=C sort | sed 's/^[^	]*	//'
+}
+
+# words(TEXT), for awk, splits a value of a unit into word[1], word[2] and so
+# on, and returns their number. sure[n] is 0 where the word depends on an escape
+# or a specifier, or its quote does not end.
+unit_words='
+  function words(text,    i, c, n, open, quote, escaped) {
+    n = 0; open = 0; quote = ""; escaped = 0
+    for (i = 1; i <= length(text); i++) {
+      c = substr(text, i, 1)
+      if (quote == "" && (c == " " || c == "\t")) { open = 0; continue }
+      if (!open) { word[++n] = ""; sure[n] = !escaped; open = 1 }
+      if (c == "%" && substr(text, i + 1, 1) == "%") i++
+      else if (c == "%") sure[n] = 0
+      else if (c == "\\") { sure[n] = 0; escaped = 1 }
+      if (quote != "" && c == quote) quote = ""
+      else if (quote == "" && (c == "\"" || c == "\047")) quote = c
+      else word[n] = word[n] c
+    }
+    if (quote != "") sure[n] = 0
+    return n
+  }'
+
+# unit_settings reads unit_lines and prints the variables they set as env file
+# lines, the last value of each. A variable that is not certain gets a line that
+# no shell can read as an assignment.
+unit_settings() {
+  awk -v q="'" "$unit_words"'
+    /^Environment[ \t]*=/ {
+      sub(/^[^=]*=[ \t]*/, "")
+      if ($0 == "") { split("", value); split("", unsure) }
+      n = words($0)
+      for (i = 1; i <= n; i++) {
+        name = substr(word[i], 1, index(word[i], "=") - 1)
+        if (!sure[i] && word[i] ~ /LATTICE_LEVEL/) name = "LATTICE_LEVEL"
+        if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+        delete value[name]; delete unsure[name]
+        if (sure[i]) value[name] = substr(word[i], length(name) + 2)
+        else unsure[name] = 1
+      }
+    }
+    END {
+      for (name in value) { text = value[name]; gsub(q, q "\\" q q, text); print name "=" q text q }
+      for (name in unsure) print name "=x /not/certain"
+    }'
+}
+
+# unsure_level FILE refuses an install whose level the installer would lose.
+unsure_level() {
+  die "$1 sets LATTICE_LEVEL, but the level that counts cannot be read for certain; set it in the env file $env_path only and run the installer again"
+}
+
+# check_unit_level FILE: the level is not set by a line of the unit or drop-in
+# that the installer does not take over: another env file or command. One in a
+# drop-in would also count after the env file written by this run.
+check_unit_level() {
+  if [ "$1" = "$unit_path" ] && [ -n "$given_level" ]; then return 0; fi
+  if unit_lines "$1" | grep -v '^Environment[[:space:]]*=' | grep -q LATTICE_LEVEL; then unsure_level "$1"; fi
+  unit_lines "$1" | sed -n 's/^EnvironmentFile[[:space:]]*=[[:space:]]*-\{0,1\}//p' | while IFS= read -r named; do
+    case "$named" in "$env_path"|"$loaded_env") continue ;; *%*) unsure_level "$1" ;; esac
+    IFS=""
+    for file in $named; do
+      if [ -f "$file" ] && grep -v '^[[:space:]]*[#;]' "$file" | grep -q LATTICE_LEVEL; then unsure_level "$1, through $file,"; fi
+    done
+  done || exit 1
 }
 
 # plist_settings FILE prints the LATTICE_* and proxy entries of a launchd plist as env
@@ -397,20 +486,22 @@ plist_others() {
 # unit_others OLD NEW CARRIED prints the names of the lines of a unit or init
 # script OLD that NEW does not have.
 unit_others() {
-  awk -v carried=" $3 " '
+  awk -v carried=" $3 " "$unit_words"'
     { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
     FILENAME == ARGV[1] { kept[$0] = 1; next }
     $0 == "" || /^[#;]/ || ($0 in kept) { next }
     /^ExecStart=/ {
-      for (i = 2; i <= NF; i++) { name = $i; sub(/=.*/, "", name); printf " argument %s", (name ~ /^-/ ? name : "(a value)") }
+      n = words($0)
+      for (i = 2; i <= n; i++) { name = word[i]; sub(/=.*/, "", name); printf " argument %s", (name ~ /^-/ ? name : "(a value)") }
       next
     }
-    /^Environment=/ {
-      name = substr($0, 13)
-      several = name !~ /^"[^"]*"$/ && name ~ /[" \t]/
-      sub(/^["\047]/, "", name)
-      sub(/=.*/, "", name)
-      if (several || index(carried, " " name " ") == 0) printf " Environment=%s%s", name, (several ? " and others on its line" : "")
+    /^Environment[ \t]*=/ {
+      sub(/^[^=]*=[ \t]*/, "")
+      n = words($0)
+      for (i = 1; i <= n; i++) {
+        name = substr(word[i], 1, index(word[i], "=") - 1)
+        if (name != "" && index(carried, " " name " ") == 0) printf " Environment=%s", name
+      }
       next
     }
     /^export [A-Za-z_][A-Za-z0-9_]*/ { name = $2; sub(/=.*/, "", name); printf " %s", name; next }
@@ -554,9 +645,20 @@ load_existing_config() {
     load_env_settings "$candidate"
     break
   done
-  # A variable in the unit counts after the env file, as systemd has it.
+  # A variable of the unit or its drop-ins counts after the env file, as systemd
+  # has it.
   if [ "$os" = "linux" ] && [ "$action" = "install" ] && [ -f "$unit_path" ]; then
-    carry_settings "$(unit_settings "$unit_path" | grep -E '^(LATTICE_|HTTPS?_PROXY=|NO_PROXY=|https?_proxy=|no_proxy=)')" "$unit_path"
+    unit_text="$(unit_lines "$unit_path")" || die "cannot read $unit_path"
+    check_unit_level "$unit_path"
+    dropins="$(unit_dropins)"
+    while IFS= read -r dropin; do
+      [ -n "$dropin" ] || continue
+      unit_text="$unit_text$nl$(unit_lines "$dropin")" || die "cannot read $dropin"
+      check_unit_level "$dropin"
+    done <<EOF
+$dropins
+EOF
+    carry_settings "$(printf '%s\n' "$unit_text" | unit_settings | grep -E '^(LATTICE_|HTTPS?_PROXY=|NO_PROXY=|https?_proxy=|no_proxy=)')" "$unit_path or its drop-ins"
   fi
   adopt_home
   [ -n "$bin_path" ] || bin_path="$LATTICE_HOME/lattice-agent"
@@ -997,8 +1099,10 @@ case "$kind" in openrc|procd) restore_missing "$service_file" ;; esac
 if [ -z "$given_level" ]; then
   settings_gone=""
   if [ "$kind" != launchd ] && [ ! -f "$env_path" ] && [ -f "$service_file" ] && grep -F "$env_path" "$service_file" | grep -Fvq "=-$env_path"; then settings_gone=1; fi
-  if [ -z "$loaded_env$carried_keys" ] && { [ -e "$bin_path" ] || [ -f "$service_file" ]; }; then settings_gone=1; fi
+  if [ -z "$loaded_env${carried_LATTICE_NODE_ID:-}" ] && { [ -e "$bin_path" ] || [ -f "$service_file" ]; }; then settings_gone=1; fi
   [ -z "$settings_gone" ] || die "an agent is installed here but its settings are gone: $env_path is missing, so its level is not known. Put the file back, or give this run LATTICE_LEVEL together with LATTICE_SERVER, LATTICE_NODE_ID and LATTICE_NODE_TOKEN"
+  # An init script is a shell script that this run replaces.
+  case "$kind" in openrc|procd) if [ -f "$service_file" ] && grep '^[^#]*LATTICE_LEVEL' "$service_file" >/dev/null; then unsure_level "$service_file"; fi ;; esac
 fi
 if [ -z "$server" ] || [ -z "$node_id" ] || [ -z "$token" ]; then
   die "set LATTICE_SERVER, LATTICE_NODE_ID, and LATTICE_NODE_TOKEN (copy the enroll command from the dashboard)"
@@ -1372,9 +1476,13 @@ LATTICE_PROXY_USAGE_XRAY_BIN=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_BIN:-}")
 LATTICE_PROXY_USAGE_XRAY_PATTERN=$(quote_env "${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}")
 LATTICE_FALLBACK_SERVERS=$(quote_env "${LATTICE_FALLBACK_SERVERS:-}")
 LATTICE_WG_RERESOLVE_INTERVAL=$(quote_env "${LATTICE_WG_RERESOLVE_INTERVAL:-}")
-LATTICE_LEVEL=$(quote_env "${LATTICE_LEVEL-open}")
 LATTICE_ACCEPT_PUSHED_FALLBACKS=$(quote_env "${LATTICE_ACCEPT_PUSHED_FALLBACKS-0}")
 EOF
+# Without a level nothing is written, so that one set elsewhere still counts.
+# The agent takes none for open.
+if [ -n "${LATTICE_LEVEL+set}" ]; then
+  printf 'LATTICE_LEVEL=%s\n' "$(quote_env "$LATTICE_LEVEL")" >>"$new_env" || die "cannot write to $tmp_dir"
+fi
 # Every other setting carried from the existing install, as it was. A value
 # given to this run wins, as it does for the settings above.
 kept_keys=""
@@ -1386,6 +1494,7 @@ for key in $carried_keys; do
 done
 [ -z "$kept_keys" ] || log "kept existing settings:$kept_keys"
 kept_plist_entries() {
+  if [ -n "${LATTICE_LEVEL+set}" ]; then printf '    <key>LATTICE_LEVEL</key><string>%s</string>\n' "$(xml_escape "$LATTICE_LEVEL")"; fi
   for key in $kept_keys; do
     effective_value "$key"
     printf '    <key>%s</key><string>%s</string>\n' "$key" "$(xml_escape "$value")"
@@ -1532,7 +1641,6 @@ EOF
     <key>LATTICE_PROXY_USAGE_XRAY_PATTERN</key><string>$(xml_escape "${LATTICE_PROXY_USAGE_XRAY_PATTERN:-}")</string>
     <key>LATTICE_FALLBACK_SERVERS</key><string>$(xml_escape "${LATTICE_FALLBACK_SERVERS:-}")</string>
     <key>LATTICE_WG_RERESOLVE_INTERVAL</key><string>$(xml_escape "${LATTICE_WG_RERESOLVE_INTERVAL:-}")</string>
-    <key>LATTICE_LEVEL</key><string>$(xml_escape "${LATTICE_LEVEL-open}")</string>
     <key>LATTICE_ACCEPT_PUSHED_FALLBACKS</key><string>$(xml_escape "${LATTICE_ACCEPT_PUSHED_FALLBACKS-0}")</string>
 $(kept_plist_entries)
   </dict>

@@ -393,7 +393,13 @@ The installer refuses the following before it changes or downloads anything:
 
 - a value with a line break in it, naming the setting and not its value;
 - on macOS, a node ID or token that differs between the plist and the env file,
-  unless the run gives both `LATTICE_NODE_ID` and `LATTICE_NODE_TOKEN`.
+  unless the run gives both `LATTICE_NODE_ID` and `LATTICE_NODE_TOKEN`;
+- a `LATTICE_LEVEL` it finds but cannot read for certain, such as one with an
+  escape or in a second env file. Set the level in the env file only.
+
+On systemd the settings in `Environment=` lines of the unit and its drop-ins are
+kept as well; the env file counts before them. When no level is found anywhere,
+none is written, and the agent runs as an open one.
 
 Owners, modes and directories change only after the new binary is verified. A
 line the installer cannot read is named in a warning. On systemd it reads the

@@ -1473,6 +1473,81 @@ for round in 1 2; do
 done
 if grep -Fq "not kept" "$KEEP_TMP/unit/install.log"; then keep_fail unit "an install of its own names dropped settings"; fi
 
+# The level of a systemd service is also read from its drop-ins, as systemd
+# reads them.
+# level_unit NAME DROPIN_TEXT [ENV_LINE]: an install whose env file has no level.
+level_unit() {
+  rm -rf "$KEEP_TMP/$1" "$KEEP_TMP/$1.was"
+  keep_env "$1" ${3+"$3"}
+  printf '[Service]\nEnvironmentFile=%s\nExecStart=%s\n' "$KEEP_TMP/$1/lattice-agent.env" "$KEEP_TMP/$1/lattice-agent" >"$KEEP_TMP/$1/agent.service"
+  cp "$KEEP_TMP/$1/agent.service" "$KEEP_TMP/$1.was/"
+  mkdir "$KEEP_TMP/$1/agent.service.d"
+  printf '[Service]\n%s\n' "$2" >"$KEEP_TMP/$1/agent.service.d/override.conf"
+}
+name=level-read
+for text in 'Environment=LATTICE_LEVEL=private' "Environment='LATTICE_LEVEL=private'" 'Environment="LATTICE_LEVEL=private"' \
+  'Environment=LATTICE_NOTE=x "LATTICE_LEVEL=private" '"'LATTICE_DESC=a b'" 'Environment = LATTICE_NOTE=x \
+# a comment between the two
+  LATTICE_LEVEL=private' 'Environment=LATTICE_LEVEL=open
+Environment=
+Environment=LATTICE_LEVEL=private LATTICE_NO_EXEC=1'; do
+  level_unit "$name" "$text"
+  for round in 1 2; do
+    run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed with: $text"
+    expect_setting "$name" LATTICE_LEVEL private
+  done
+  case "$text" in *DESC*) expect_setting "$name" LATTICE_DESC "a b"; expect_setting "$name" LATTICE_NOTE x ;; *NO_EXEC*) expect_setting "$name" LATTICE_NO_EXEC 1 ;; esac
+done
+# The files count in the order of their names, whatever directory they are in,
+# and the env file counts after all of them.
+name=level-order
+level_unit "$name" 'Environment=LATTICE_LEVEL=open'
+RUN_DROPINS="$KEEP_TMP/run-systemd/lattice-agent-test-$$.service.d"
+mkdir -p "$RUN_DROPINS"
+printf '[Service]\nEnvironment=LATTICE_LEVEL=observe\n' >"$RUN_DROPINS/zz.conf"
+printf '[Service]\nEnvironment=LATTICE_LEVEL=open\n' >"$RUN_DROPINS/override.conf"
+run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed"
+expect_setting "$name" LATTICE_LEVEL observe
+level_unit "$name" 'Environment=LATTICE_LEVEL=open' "LATTICE_LEVEL='private'"
+run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed"
+expect_setting "$name" LATTICE_LEVEL private
+rm -rf "$RUN_DROPINS"
+# A level that is there but not certain is refused, and a given one settles it
+# where the env file is what counts.
+name=level-unsure
+printf "LATTICE_LEVEL='private'\n" >"$KEEP_TMP/extra.env"
+for text in 'Environment="LATTICE_LEVEL=pri\x76ate"' 'Environment=LATTICE_LEVEL=%i' 'Environment="LATTICE_LEVEL=private' 'Environment=LATTICE_NOTE=\" LATTICE_LEVEL=private' \
+  "EnvironmentFile=$KEEP_TMP/extra.env" "EnvironmentFile=-$KEEP_TMP/ext*.env" 'ExecStart=
+ExecStart=/usr/bin/env LATTICE_LEVEL=private /x/lattice-agent'; do
+  level_unit "$name" "$text"
+  if run_systemd "$name" "$KEEP_BIN"; then keep_fail "$name" "it was installed with: $text"; fi
+  expect_untouched "$name" "LATTICE_LEVEL"
+  given_rc=0
+  run_systemd "$name" "$KEEP_BIN" LATTICE_LEVEL=private || given_rc=$?
+  case "$text" in
+    Environment=*) [ "$given_rc" = 0 ] || keep_fail "$name" "a given level does not settle: $text" ;;
+    *) [ "$given_rc" != 0 ] || keep_fail "$name" "it was installed although this counts after the env file: $text" ;;
+  esac
+done
+level_unit "$name" 'Nice=1' "LATTICE_LEVEL = 'private'"
+if run_systemd "$name" "$KEEP_BIN"; then keep_fail "$name" "a level with spaces around its sign was lost"; fi
+expect_untouched "$name" "LATTICE_LEVEL"
+level_unit "$name" 'Nice=1'
+printf 'EnvironmentFile=%s\n' "$KEEP_TMP/extra.env" >>"$KEEP_TMP/$name/agent.service"
+cp "$KEEP_TMP/$name/agent.service" "$KEEP_TMP/$name.was/"
+if run_systemd "$name" "$KEEP_BIN"; then keep_fail "$name" "the level of a second env file was lost"; fi
+expect_untouched "$name" "LATTICE_LEVEL"
+keep_env "$name-shell" "LATTICE_LEVEL='private' x"
+if run_keep "$name-shell" "$KEEP_MAC_BIN"; then keep_fail "$name-shell" "a level the shell cannot read was lost"; fi
+expect_untouched "$name-shell" "LATTICE_LEVEL"
+# No level anywhere: none is written, so that one set elsewhere still counts.
+level_unit level-none 'Nice=1'
+run_systemd level-none "$KEEP_BIN" || keep_fail level-none "install failed"
+keep_env level-none-mac
+keep_plist level-none-mac LATTICE_NOTE x
+run_keep level-none-mac "$KEEP_MAC_BIN" || keep_fail level-none-mac "install failed"
+if grep -F LATTICE_LEVEL "$KEEP_TMP"/level-none*/lattice-agent.env "$KEEP_TMP/level-none-mac/agent.plist"; then keep_fail level-none "a level was made up"; fi
+
 # The new files are complete beside their targets before the service stops. A
 # start that fails puts the old ones back and starts them.
 # old_install NAME: a running install whose files are saved in NAME.was.
