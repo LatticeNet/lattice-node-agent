@@ -222,6 +222,27 @@ setting_in() {
   ) 2>/dev/null || true
 }
 
+# words(TEXT), for awk, splits a value of a unit into word[1], word[2] and so
+# on, and returns their number. sure[n] is 0 where the word depends on an escape
+# or a specifier, or its quote does not end.
+unit_words='
+  function words(text,    i, c, n, open, quote, escaped) {
+    n = 0; open = 0; quote = ""; escaped = 0
+    for (i = 1; i <= length(text); i++) {
+      c = substr(text, i, 1)
+      if (quote == "" && (c == " " || c == "\t")) { open = 0; continue }
+      if (!open) { word[++n] = ""; sure[n] = !escaped; open = 1 }
+      if (c == "%" && substr(text, i + 1, 1) == "%") i++
+      else if (c == "%") sure[n] = 0
+      else if (c == "\\") { sure[n] = 0; escaped = 1 }
+      if (quote != "" && c == quote) quote = ""
+      else if (quote == "" && (c == "\"" || c == "\047")) quote = c
+      else word[n] = word[n] c
+    }
+    if (quote != "") sure[n] = 0
+    return n
+  }'
+
 default_state_dir=""
 detect_systemd_install() {
   [ "$os" = "linux" ] || return 0
@@ -232,7 +253,7 @@ detect_systemd_install() {
   for candidate in lattice-agent lattice-node-agent; do
     unit="/etc/systemd/system/${candidate}.service"
     [ -f "$unit" ] || continue
-    detected_bin="$(sed -n 's/^ExecStart=//p' "$unit" | sed -n '1p' | awk '{print $1}')"
+    detected_bin="$(sed -n 's/^ExecStart=//p' "$unit" | sed -n '1p' | awk "$unit_words"'{ words($0); print word[1] }')"
     case "$detected_bin" in
       */lattice-agent) ;;
       *) continue ;;
@@ -240,7 +261,7 @@ detect_systemd_install() {
     service_name="$candidate"
     [ -n "$bin_path" ] || bin_path="$detected_bin"
     if [ -z "$env_path" ]; then
-      detected_env="$(sed -n 's/^EnvironmentFile=-\{0,1\}//p' "$unit" | sed -n '1p' | awk '{print $1}')"
+      detected_env="$(sed -n 's/^EnvironmentFile=-\{0,1\}//p' "$unit" | sed -n '1p' | sed 's/[[:space:]]*$//; s/%%/%/g')"
       [ -n "$detected_env" ] && env_path="$detected_env"
     fi
     if [ "$env_path" = "/opt/lattice/node-agent/agent.env" ]; then
@@ -364,27 +385,6 @@ unit_dropins() {
   done | LC_ALL=C sort | sed 's/^[^	]*	//'
 }
 
-# words(TEXT), for awk, splits a value of a unit into word[1], word[2] and so
-# on, and returns their number. sure[n] is 0 where the word depends on an escape
-# or a specifier, or its quote does not end.
-unit_words='
-  function words(text,    i, c, n, open, quote, escaped) {
-    n = 0; open = 0; quote = ""; escaped = 0
-    for (i = 1; i <= length(text); i++) {
-      c = substr(text, i, 1)
-      if (quote == "" && (c == " " || c == "\t")) { open = 0; continue }
-      if (!open) { word[++n] = ""; sure[n] = !escaped; open = 1 }
-      if (c == "%" && substr(text, i + 1, 1) == "%") i++
-      else if (c == "%") sure[n] = 0
-      else if (c == "\\") { sure[n] = 0; escaped = 1 }
-      if (quote != "" && c == quote) quote = ""
-      else if (quote == "" && (c == "\"" || c == "\047")) quote = c
-      else word[n] = word[n] c
-    }
-    if (quote != "") sure[n] = 0
-    return n
-  }'
-
 # unit_settings reads unit_lines and prints the variables they set as env file
 # lines, the last value of each. A variable that is not certain gets a line that
 # no shell can read as an assignment.
@@ -420,7 +420,7 @@ unsure_level() {
 check_unit_level() {
   if [ "$1" = "$unit_path" ] && [ -n "$given_level" ]; then return 0; fi
   if unit_lines "$1" | grep -v '^Environment[[:space:]]*=' | grep -q LATTICE_LEVEL; then unsure_level "$1"; fi
-  unit_lines "$1" | sed -n 's/^EnvironmentFile[[:space:]]*=[[:space:]]*-\{0,1\}//p' | while IFS= read -r named; do
+  unit_lines "$1" | sed -n 's/%%/%/g; s/^EnvironmentFile[[:space:]]*=[[:space:]]*-\{0,1\}//p' | while IFS= read -r named; do
     case "$named" in "$env_path"|"$loaded_env") continue ;; *%*) unsure_level "$1" ;; esac
     IFS=""
     for file in $named; do
@@ -1510,6 +1510,10 @@ case "$kind" in
       unit_identity="User=$run_user
 Group=$run_group"
     fi
+    # A path of plain characters stays without quotes, as earlier versions of
+    # this installer read it.
+    unit_bin="$(printf '%s' "$bin_path" | sed 's/[\\"]/\\&/g; s/%/%%/g')"
+    case "$bin_path" in *[!A-Za-z0-9_./+@:-]*) unit_bin="\"$unit_bin\"" ;; esac
     cat >"$new_service" <<EOF || die "cannot write to $tmp_dir"
 [Unit]
 Description=Lattice node agent
@@ -1519,8 +1523,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 $unit_identity
-EnvironmentFile=$env_path
-ExecStart=$bin_path
+EnvironmentFile=$(printf '%s' "$env_path" | sed 's/%/%%/g')
+ExecStart=$unit_bin
 Delegate=yes
 Restart=always
 RestartSec=10

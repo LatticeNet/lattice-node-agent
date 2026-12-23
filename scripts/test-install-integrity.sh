@@ -1548,6 +1548,24 @@ keep_plist level-none-mac LATTICE_NOTE x
 run_keep level-none-mac "$KEEP_MAC_BIN" || keep_fail level-none-mac "install failed"
 if grep -F LATTICE_LEVEL "$KEEP_TMP"/level-none*/lattice-agent.env "$KEEP_TMP/level-none-mac/agent.plist"; then keep_fail level-none "a level was made up"; fi
 
+# A binary path with a space is one word of the unit, and a plain one is written
+# as it is. The unit that has it is found again without being told the path.
+name="space path"
+rm -rf "$KEEP_TMP/$name"
+keep_env "$name"
+run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed"
+grep -Fxq "ExecStart=\"$KEEP_TMP/$name/lattice-agent\"" "$KEEP_TMP/$name/agent.service" || keep_fail "$name" "the path is not quoted in ExecStart"
+grep -Fxq "EnvironmentFile=$KEEP_TMP/$name/lattice-agent.env" "$KEEP_TMP/$name/agent.service" || keep_fail "$name" "the env file is not named as it is"
+grep -Fxq "ExecStart=$KEEP_TMP/level-none/lattice-agent" "$KEEP_TMP/level-none/agent.service" || keep_fail level-none "a plain path is quoted"
+mkdir -p "$KEEP_TMP/etc-systemd"
+cp "$KEEP_TMP/$name/agent.service" "$KEEP_TMP/etc-systemd/lattice-agent.service"
+sed "s#/etc/systemd/system#$KEEP_TMP/etc-systemd#g" "$KEEP_TMP/install-systemd.sh" >"$KEEP_TMP/install-found.sh"
+KEEP_INSTALLER="$KEEP_TMP/install-found.sh"
+run_keep "$name" "$KEEP_BIN" LATTICE_HOME="$KEEP_TMP/found-home" LATTICE_AGENT_SERVICE= LATTICE_AGENT_UNIT= || keep_fail "$name" "the install was not found"
+unset KEEP_INSTALLER
+[ ! -e "$KEEP_TMP/found-home/lattice-agent" ] || keep_fail "$name" "a second agent was installed"
+cmp -s "$KEEP_TMP/etc-systemd/lattice-agent.service" "$KEEP_TMP/$name/agent.service" || keep_fail "$name" "the unit changed"
+
 # The new files are complete beside their targets before the service stops. A
 # start that fails puts the old ones back and starts them.
 # old_install NAME: a running install whose files are saved in NAME.was.
