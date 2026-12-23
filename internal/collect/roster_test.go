@@ -506,6 +506,52 @@ tcp LISTEN 0 4096 127.0.0.1:18082 0.0.0.0:* users:(("xray",pid=11,fd=4))
 	}
 }
 
+func TestAStoppedForwarderKeepsItsLinks(t *testing.T) {
+	h := newHost(t, fakeProcess{pid: 11, exe: "/usr/local/bin/xray", cgroup: "/system.slice/xray.service"})
+	h.ss = "tcp LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:* users:((\"xray\",pid=11,fd=3))\n"
+	h.files["/etc/nginx/sites-enabled/default"] = sampleNginxRelayConfig
+	h.files["/etc/realm/a.toml"] = sampleRealmConfig
+	describe := func(enabled string) {
+		h.list = "xray.service loaded active running x\nnginx.service loaded failed failed x\nrealm.service loaded inactive dead x\n"
+		h.show = shown("xray.service", "active", "running", "/etc/systemd/system/xray.service") +
+			shown("nginx.service", "failed", "failed", "/usr/lib/systemd/system/nginx.service", "UnitFileState=enabled", "Type=forking", "Result=exit-code") +
+			shown("realm.service", "inactive", "dead", "/usr/lib/systemd/system/realm.service", "UnitFileState="+enabled)
+	}
+	links := func(after time.Duration) string {
+		t.Helper()
+		got, _, err, _ := h.scan(scanTime.Add(after))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, name := range []string{"nginx", "realm"} {
+			for _, l := range got["service:node-1/systemd/"+name+".service"].links {
+				if l.To != "service:node-1/systemd/xray.service" {
+					t.Errorf("unexpected target %+v", l)
+				}
+				out = append(out, name+" "+l.Rel+" "+l.Attrs["server_name"]+" "+l.Attrs["target_port"])
+			}
+		}
+		return strings.Join(out, ", ")
+	}
+
+	describe("enabled")
+	if got := links(0); got != "nginx proxies_to hk.example.internal 18080, realm forwards_to  18080" {
+		t.Errorf("a failed nginx and a stopped realm: %q", got)
+	}
+	// A unit that is stopped and disabled is not listed, so nothing may point
+	// from it.
+	describe("disabled")
+	if got := links(10 * time.Minute); got != "nginx proxies_to hk.example.internal 18080" {
+		t.Errorf("realm disabled: %q", got)
+	}
+	// nginx started by hand is not the unit's process.
+	h.start(fakeProcess{pid: 20, exe: "/usr/sbin/nginx", cgroup: "/user.slice/user-0.slice/session-1.scope"})
+	if got := links(20 * time.Minute); got != "" {
+		t.Errorf("nginx runs outside its unit: %q", got)
+	}
+}
+
 func hashOf(t *testing.T, h *host, at time.Time) string {
 	t.Helper()
 	batch, err := h.units.Collect(context.Background(), "node-1", at, NewCommandCache(h.run))

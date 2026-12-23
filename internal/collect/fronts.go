@@ -326,8 +326,10 @@ func (f FrontConfigs) read(globs []string) [][]byte {
 	return out
 }
 
-// edges links nginx and realm to the local services they forward to.
-func (f FrontConfigs) edges(nodeID string, view *hostView, containers []containerGroup) []model.GraphEdge {
+// edges links nginx and realm to the local services they forward to. A
+// forwarder that is stopped keeps its links, read from the same files, so that
+// the server can say what its being down affects.
+func (f FrontConfigs) edges(nodeID string, view *hostView, units []unitStatus, containers []containerGroup) []model.GraphEdge {
 	byPort := map[int]string{}
 	for _, o := range view.owners(ownerUnit) {
 		for _, s := range view.sockets[o] {
@@ -356,6 +358,15 @@ func (f FrontConfigs) edges(nodeID string, view *hostView, containers []containe
 			if p.exe == exe && p.owner.kind == ownerUnit {
 				from = serviceID(nodeID, "systemd", p.owner.name)
 				break
+			}
+		}
+		// Without a process only the unit's name says what it would run. One
+		// started by hand outside its unit is not the unit's doing.
+		if from == "" && !view.runs(exe) {
+			for _, u := range units {
+				if u.name == exe+".service" && u.origin != "" {
+					from = serviceID(nodeID, "systemd", u.name)
+				}
 			}
 		}
 		if from == "" {
