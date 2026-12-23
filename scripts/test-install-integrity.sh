@@ -17,6 +17,11 @@ trap cleanup EXIT
 
 mkdir -p "$FAKEBIN" "$HOME_DIR"
 
+# On a host that runs systemd the installer checks that it can write the unit
+# before it fetches anything, and these tests may run without root.
+LATTICE_AGENT_UNIT="$TMP/lattice-agent.service"
+export LATTICE_AGENT_UNIT
+
 # The installer makes root the owner of its home, which a test run without
 # root cannot do: every fake PATH records the call instead.
 cat >"$FAKEBIN/chown" <<'SH'
