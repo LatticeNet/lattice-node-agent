@@ -219,6 +219,31 @@ func (s *offeringServer) everyOrder(t *testing.T) (taskMark, scriptMark string) 
 	return taskMark, scriptMark
 }
 
+// Without debug, a config fetch that fails is in the log once, and so is its
+// recovery.
+func TestAgentProcessLogsConfigFailureOnceAndItsRecovery(t *testing.T) {
+	target, _ := newRedirectTarget(t)
+	server := newOfferingServer(t)
+	server.mu.Lock()
+	server.redirect, server.redirected = target, []string{"/api/agent/config"}
+	server.mu.Unlock()
+	agent := startAgentProcess(t, server)
+	waitFor(t, "three config fetches", func() bool { return len(server.received("/api/agent/config")) >= 3 })
+	const failed, works = "agent config fetch failed", "agent config fetch works again"
+	if text := agent.out.String(); strings.Count(text, failed) != 1 || strings.Contains(text, works) {
+		t.Fatalf("the failure is logged %d times", strings.Count(text, failed))
+	}
+	server.mu.Lock()
+	server.redirected = nil
+	server.mu.Unlock()
+	waitFor(t, "the recovery", func() bool { return strings.Contains(agent.out.String(), works) })
+	fetches := len(server.received("/api/agent/config"))
+	waitFor(t, "more fetches", func() bool { return len(server.received("/api/agent/config")) >= fetches+3 })
+	if text := agent.out.String(); strings.Count(text, failed) != 1 || strings.Count(text, works) != 1 {
+		t.Fatal("one failure and one recovery are logged more than once")
+	}
+}
+
 // The control for the two tests after it: an open node takes what it is
 // offered, so an order missing below is missing because of the level.
 func TestAgentProcessOpenTakesOrders(t *testing.T) {

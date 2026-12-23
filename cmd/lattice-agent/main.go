@@ -626,9 +626,10 @@ func main() {
 	if cfg.NoLogTail {
 		log.Printf("log tail: -no-log-tail set; no log source is tailed, and each is reported as refused")
 	}
-	if agentCfg, err := fetchAgentConfig(cfg); err != nil {
-		debugf(cfg, "agent config fetch failed: %v", err)
-	} else {
+	var configLog configFetchLog
+	agentCfg, err := fetchAgentConfig(cfg)
+	configLog.note(err)
+	if err == nil {
 		prevID := cfg.NodeID
 		applyAgentConfig(&cfg, agentCfg)
 		cfg.Prefetch.SetEndpoint(cfg.Server, cfg.NodeID)
@@ -771,8 +772,8 @@ func main() {
 		prevServer, prevNodeID := cfg.Server, cfg.NodeID
 		configErr := health.run(stepConfig, func() error {
 			agentCfg, err := fetchAgentConfig(cfg)
+			configLog.note(err)
 			if err != nil {
-				debugf(cfg, "agent config fetch failed: %v", err)
 				return err
 			}
 			applyAgentConfig(&cfg, agentCfg)
@@ -1055,6 +1056,24 @@ func fetchMonitors(cfg agentConfig) ([]model.Monitor, error) {
 	}
 	debugf(cfg, "monitor assignments fetched: count=%d", len(monitors))
 	return monitors, nil
+}
+
+// configFetchLog writes a failed config fetch to the log once, and its
+// recovery once. An agent without its config still beats, so the log is where
+// the node itself says that it takes no work.
+type configFetchLog struct{ failing bool }
+
+func (l *configFetchLog) note(err error) {
+	failing := err != nil
+	if failing == l.failing {
+		return
+	}
+	l.failing = failing
+	if failing {
+		log.Printf("agent config fetch failed, keeping the settings in use until it works: %s", boundedLoopError(err))
+	} else {
+		log.Printf("agent config fetch works again")
+	}
 }
 
 func fetchAgentConfig(cfg agentConfig) (model.AgentConfig, error) {
