@@ -231,6 +231,84 @@ func (g containerGroup) state() serviceState {
 	return worst
 }
 
+// exitSeen is what the Status text of an exited container has told so far.
+type exitSeen struct {
+	since  time.Time // the day derived first, which is the one reported
+	latest time.Time // the latest moment the exit can have happened
+}
+
+var (
+	exitedAgoRe = regexp.MustCompile(`^Exited \(\d+\) (?:(Less than a second)|About (a minute|an hour)|(\d{1,4}) (second|minute|hour|day|week|month|year)s?) ago$`)
+	exitUnits   = map[string]time.Duration{
+		"second": time.Second, "minute": time.Minute, "hour": time.Hour, "day": 24 * time.Hour,
+		"week": 7 * 24 * time.Hour, "month": 30 * 24 * time.Hour, "year": 365 * 24 * time.Hour,
+	}
+)
+
+// exitAge reads "Exited (0) 3 weeks ago": the age Docker shows and the unit
+// it shows it in. The real age is at most one unit more.
+func exitAge(status string) (age, unit time.Duration, ok bool) {
+	m := exitedAgoRe.FindStringSubmatch(status)
+	switch {
+	case m == nil:
+		return 0, 0, false
+	case m[1] != "":
+		return 0, time.Second, true
+	case m[2] == "a minute":
+		return time.Minute, time.Minute, true
+	case m[2] == "an hour":
+		return time.Hour, time.Hour, true
+	}
+	n, _ := strconv.Atoi(m[3])
+	return time.Duration(n) * exitUnits[m[4]], exitUnits[m[4]], true
+}
+
+// exitedSince gives the day each exited container went down. Docker's list
+// has no exit time, only a text that says how long ago, in units that grow
+// with the age, and inspect is not asked because it returns the environment.
+// A day derived from "3 weeks ago" moves forward every day for a week and
+// then jumps back, which would change the batch on each of those days. So the
+// first day is kept for as long as the container stays down, and replaced only
+// when the text can no longer mean the same exit.
+func (r *Roster) exitedSince(list []DockerContainerSummary, at time.Time) map[string]time.Time {
+	still := make(map[string]exitSeen, len(r.exited))
+	out := map[string]time.Time{}
+	for _, c := range list {
+		if c.State != "exited" {
+			continue
+		}
+		seen, known := r.exited[c.ID]
+		if age, unit, ok := exitAge(c.Status); ok {
+			// Docker wrote the text up to a cycle's ten seconds after at.
+			earliest, latest := at.Add(-age-unit), at.Add(-age+10*time.Second)
+			if !known || earliest.After(seen.latest) {
+				seen = exitSeen{since: at.Add(-age).UTC().Truncate(24 * time.Hour), latest: latest}
+			}
+		} else if !known {
+			continue // a text nobody here can read
+		}
+		still[c.ID] = seen
+		out[c.ID] = seen.since
+	}
+	r.exited = still
+	return out
+}
+
+// downSince is the day the last replica went down, known when all are down.
+func (g containerGroup) downSince(exited map[string]time.Time) string {
+	var last time.Time
+	for _, m := range g.members {
+		day, ok := exited[m.ID]
+		if !ok {
+			return ""
+		}
+		if day.After(last) {
+			last = day
+		}
+	}
+	return last.Format(time.RFC3339)
+}
+
 // serviceLabelKeys are the org.latticenet.service.* labels that may leave the
 // node. Any other label stays: people put credentials in labels.
 var serviceLabelKeys = []string{"id", "group", "owner", "repo", "critical"}
@@ -256,6 +334,7 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 		return model.FactBatch{}, err
 	}
 	b := newServiceBatch(nodeID, c.Name(), at)
+	exited := c.Roster.exitedSince(list, at)
 	listed := map[string]bool{}
 	for _, g := range groupContainers(nodeID, list) {
 		labels := map[string]string{
@@ -275,7 +354,9 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 			listed[m.ID] = true
 			sockets = append(sockets, view.sockets[owner{kind: ownerContainer, name: m.ID}]...)
 		}
-		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, g.state(), newListenSet(sockets, nil))
+		state := g.state()
+		state.Since = g.downSince(exited)
+		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, state, newListenSet(sockets, nil))
 	}
 	// Podman, containerd or a second Docker daemon: known by its processes only.
 	for _, o := range view.owners(ownerContainer) {

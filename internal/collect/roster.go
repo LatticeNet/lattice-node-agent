@@ -89,6 +89,7 @@ type Roster struct {
 	udpSince  map[string]time.Time
 	lastPIDs  map[int]string // executable by pid, one scan ago
 	hadDocker bool           // a daemon with its data elsewhere
+	exited    map[string]exitSeen
 }
 
 func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {

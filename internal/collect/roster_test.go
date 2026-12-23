@@ -786,6 +786,144 @@ func TestAStoppedDockerDoesNotReadAsNoContainers(t *testing.T) {
 	}
 }
 
+// dockerAgo words an age the way Docker does in the Status of a container.
+func dockerAgo(d time.Duration) string {
+	if seconds := int(d.Seconds()); seconds < 1 {
+		return "Less than a second"
+	} else if seconds == 1 {
+		return "1 second"
+	} else if seconds < 60 {
+		return fmt.Sprintf("%d seconds", seconds)
+	} else if minutes := int(d.Minutes()); minutes == 1 {
+		return "About a minute"
+	} else if minutes < 60 {
+		return fmt.Sprintf("%d minutes", minutes)
+	} else if hours := int(d.Hours() + 0.5); hours == 1 {
+		return "About an hour"
+	} else if hours < 48 {
+		return fmt.Sprintf("%d hours", hours)
+	} else if hours < 24*7*2 {
+		return fmt.Sprintf("%d days", hours/24)
+	} else if hours < 24*30*2 {
+		return fmt.Sprintf("%d weeks", hours/24/7)
+	} else if hours < 24*365*2 {
+		return fmt.Sprintf("%d months", hours/24/30)
+	}
+	return fmt.Sprintf("%d years", int(d.Hours())/24/365)
+}
+
+// exit is a container for the tests of exit times.
+type exit struct {
+	name, status string
+	at           time.Time // when it went down, for a status worded by dockerAgo
+}
+
+// exitHost is a host with Docker. list sets the containers as Docker words
+// them at a moment; scan returns the containers batch and its hash.
+func exitHost(t *testing.T) (list func(at time.Time, containers ...exit), scan func(at time.Time) (map[string]service, string)) {
+	h := newHost(t, fakeProcess{pid: 9, exe: "/usr/bin/dockerd", cgroup: "/system.slice/docker.service"})
+	list = func(at time.Time, containers ...exit) {
+		var out []string
+		for i, c := range containers {
+			state, status, labels := "exited", c.status, ""
+			if !c.at.IsZero() {
+				status = "Exited (0) " + dockerAgo(at.Sub(c.at)) + " ago"
+			}
+			if strings.HasPrefix(status, "Up") {
+				state = "running"
+			}
+			if project, service, ok := strings.Cut(c.name, "/"); ok {
+				labels = fmt.Sprintf(`,"Labels":{"com.docker.compose.project":"%s","com.docker.compose.service":"%s"}`, project, service)
+			}
+			out = append(out, fmt.Sprintf(`{"Id":"%064d","Names":["/%s-%d"],"State":"%s","Status":"%s"%s}`, i, strings.ReplaceAll(c.name, "/", "-"), i, state, status, labels))
+		}
+		h.docker = "[" + strings.Join(out, ",") + "]"
+	}
+	scan = func(at time.Time) (map[string]service, string) {
+		t.Helper()
+		batch, err := ContainersCollector{Roster: h.roster}.Collect(context.Background(), "node-1", at, NewCommandCache(h.run))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := CanonicalHash(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return services(t, batch), hash
+	}
+	return list, scan
+}
+
+func TestAnExitedContainerSaysSinceWhen(t *testing.T) {
+	list, scan := exitHost(t)
+
+	// Thirty days of scans, with exits of every age the text has a unit for.
+	exits := []exit{
+		{name: "seconds", at: scanTime.Add(-5 * time.Second)}, {name: "minutes", at: scanTime.Add(-90 * time.Second)},
+		{name: "hours", at: scanTime.Add(-100 * time.Minute)}, {name: "days", at: scanTime.Add(-71 * time.Hour)},
+		{name: "weeks", at: scanTime.Add(-20 * 24 * time.Hour)}, {name: "months", at: scanTime.Add(-200 * 24 * time.Hour)},
+		{name: "years", at: scanTime.Add(-800 * 24 * time.Hour)},
+		{name: "stack/web", at: scanTime.Add(-20 * 24 * time.Hour)}, {name: "stack/web", at: scanTime.Add(-50 * time.Hour)},
+		{name: "half/web", at: scanTime.Add(-50 * time.Hour)}, {name: "half/web", status: "Up 3 days"},
+		{name: "foreign", status: "Beendet (0) vor 3 Wochen"}, {name: "endless", status: "Exited (0) 99999999999 years ago"}, {name: "blank"},
+	}
+	list(scanTime, exits...)
+	first, want := scan(scanTime)
+	for id, since := range map[string]string{
+		"container/seconds-0": "2026-12-22T00:00:00Z", "container/minutes-1": "2026-12-22T00:00:00Z", "container/hours-2": "2026-12-22T00:00:00Z",
+		"container/days-3": "2026-12-20T00:00:00Z", "container/weeks-4": "2026-12-08T00:00:00Z", "container/months-5": "2026-06-25T00:00:00Z",
+		"container/years-6":    "2024-12-22T00:00:00Z",
+		"compose/stack/web":    "2026-12-20T00:00:00Z", // the replica that went down last
+		"compose/half/web":     "",                     // one replica still runs
+		"container/foreign-11": "", "container/endless-12": "", "container/blank-13": "",
+	} {
+		if s, ok := first["service:node-1/"+id]; !ok || s.state.Since != since {
+			t.Errorf("%s: since %q, want %q", id, s.state.Since, since)
+		}
+	}
+	for i, at := 0, scanTime; at.Before(scanTime.Add(30 * 24 * time.Hour)); i, at = i+1, at.Add(17*time.Minute) {
+		// Docker answers some seconds into the cycle, never the same number.
+		list(at.Add(time.Duration(i*7%10)*time.Second), exits...)
+		if _, hash := scan(at); hash != want {
+			t.Fatalf("the scan at %s has another hash", at)
+		}
+	}
+
+	// One of them ran again and went down between two scans.
+	at := scanTime.Add(30 * 24 * time.Hour)
+	exits[4].at = at.Add(-20 * time.Second)
+	list(at, exits...)
+	if got, _ := scan(at); got["service:node-1/container/weeks-4"].state.Since != "2027-01-21T00:00:00Z" || got["service:node-1/container/days-3"].state.Since != "2026-12-20T00:00:00Z" {
+		t.Errorf("a newer exit: %q, and the one next to it %q", got["service:node-1/container/weeks-4"].state.Since, got["service:node-1/container/days-3"].state.Since)
+	}
+	// Another was seen running in between.
+	exits[5] = exit{name: "months", status: "Up 2 minutes"}
+	list(at.Add(time.Minute), exits...)
+	if got, _ := scan(at.Add(time.Minute)); got["service:node-1/container/months-5"].state.Since != "" {
+		t.Error("a running container has no exit")
+	}
+	exits[5] = exit{name: "months", status: "Exited (1) 40 seconds ago"}
+	list(at.Add(2*time.Minute), exits...)
+	if got, _ := scan(at.Add(2 * time.Minute)); got["service:node-1/container/months-5"].state.Since != "2027-01-21T00:00:00Z" {
+		t.Errorf("after it ran again: %q", got["service:node-1/container/months-5"].state.Since)
+	}
+}
+
+// Docker words the age some seconds after the scan began. A text written late
+// in one cycle and early in the next must not read as a second exit.
+func TestOneExitIsNotReadAsTwo(t *testing.T) {
+	list, scan := exitHost(t)
+	at := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC).Add(-2 * time.Second)
+	down := exit{name: "job", at: at.Add(-50 * time.Second)}
+	list(at.Add(9*time.Second), down) // "59 seconds ago"
+	first, _ := scan(at)
+	list(at.Add(65*time.Second), down) // "About a minute ago", five seconds before it would say two
+	second, _ := scan(at.Add(65 * time.Second))
+	if a, b := first["service:node-1/container/job-0"].state.Since, second["service:node-1/container/job-0"].state.Since; a != "2027-02-28T00:00:00Z" || b != a {
+		t.Errorf("since %q, then %q", a, b)
+	}
+}
+
 func TestABatchStaysBelowTheServersBodyLimit(t *testing.T) {
 	b := newServiceBatch("node-1", "units", scanTime)
 	var sockets []socket
