@@ -48,9 +48,10 @@ for a in "$@"; do
 done
 [ "${LATTICE_AGENT_UNINSTALL:-}" = "1" ] && action="uninstall"
 
-log()  { echo "  ▸ $*"; }
-ok()   { echo "  ✓ $*"; }
-die()  { echo "lattice-agent: $*" >&2; exit 1; }
+# A message that nobody can read any more does not end the run.
+log()  { echo "  ▸ $*" || :; }
+ok()   { echo "  ✓ $*" || :; }
+die()  { echo "lattice-agent: $*" >&2 || :; exit 1; }
 
 case "$service_name" in
   ""|.*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*)
@@ -807,26 +808,36 @@ svc_restart() {
   esac
 }
 
+# svc_run COMMAND... keeps what the command prints in a file and shows it when
+# the command fails, so that it does not depend on a reader of the installer's
+# output. OpenRC starts the agent as its own child, which must not inherit the
+# signals that the swap below ignores.
+svc_run() {
+  if ( [ "$kind" != openrc ] || trap - HUP INT TERM PIPE; exec "$@" ) >"$tmp_dir/service.log" 2>&1 </dev/null; then return 0; fi
+  cat "$tmp_dir/service.log" >&2 || :
+  return 1
+}
+
 # svc_start enables and starts the service and fails when it does not stay up.
 # It runs where set -e does not apply, so every step is checked.
 svc_start() {
   case "$kind" in
     systemd)
-      systemctl daemon-reload || return 1
+      svc_run systemctl daemon-reload || return 1
       systemctl reset-failed "$service_name" 2>/dev/null || true
-      systemctl enable --now "$service_name" || return 1
+      svc_run systemctl enable --now "$service_name" || return 1
       sleep 3
       systemctl is-active --quiet "$service_name" || return 1
       ;;
     openrc)
-      rc-update add "$service_name" default || return 1
-      rc-service "$service_name" restart || return 1
+      svc_run rc-update add "$service_name" default || return 1
+      svc_run rc-service "$service_name" restart || return 1
       sleep 3
       rc-service "$service_name" status >/dev/null || return 1
       ;;
     procd)
-      "$procd_path" enable || return 1
-      "$procd_path" restart || return 1
+      svc_run "$procd_path" enable || return 1
+      svc_run "$procd_path" restart || return 1
       sleep 3
       ! ubus call service list "{\"name\":\"$service_name\"}" 2>/dev/null | grep -q '"running": false' || return 1
       ;;
@@ -838,7 +849,7 @@ svc_start() {
         sleep 1
         waited=$((waited + 1))
       done
-      launchctl bootstrap system "$plist_path" 2>/dev/null || launchctl load -w "$plist_path" || return 1
+      launchctl bootstrap system "$plist_path" 2>/dev/null || svc_run launchctl load -w "$plist_path" || return 1
       sleep 3
       svc_state="$(launchctl print "system/$plist_label" 2>/dev/null)" || return 1
       svc_state="$(printf '%s\n' "$svc_state" | sed -n 's/^[[:space:]]*state = //p' | sed -n '1p')"
@@ -1096,6 +1107,7 @@ trap cleanup_install EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 141' PIPE
 part="$tmp_dir/$artifact"
 if [ -n "$expected_sha" ]; then
   log "expected sha256 for $platform from LATTICE_AGENT_SHA256: $expected_sha"
@@ -1474,8 +1486,9 @@ each_file() {
   return "$each_rc"
 }
 
-# A closed terminal or Ctrl-C must not end the run between stop and start.
-trap : HUP INT TERM
+# From here to the end the run goes on without its terminal or a reader of its
+# output. The commands it starts ignore the same signals.
+trap '' HUP INT TERM PIPE
 log "stopping the service and moving the new files in place ..."
 svc_stop
 if ! each_file put_in_place; then
@@ -1496,9 +1509,6 @@ if [ -n "$start_failed" ]; then
   die "$start_failed; the previous install is back but did not start either"
 fi
 each_file drop_old || true
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 ok "installed binary -> $bin_path"
 ok "wrote env -> $env_path"
 if [ "$kind" = none ]; then
@@ -1507,6 +1517,6 @@ fi
 ok "$kind service enabled (boot autostart) + started"
 [ "$kind" != systemd ] || systemctl --no-pager --lines=15 status "$service_name" || true
 
-echo
+echo || :
 ok "lattice-agent ${version} installed under $LATTICE_HOME for node ${node_id}"
-echo "    status: sh install.sh --status    restart: sh install.sh --restart"
+echo "    status: sh install.sh --status    restart: sh install.sh --restart" || :

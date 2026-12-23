@@ -403,7 +403,8 @@ The new binary, env file and unit or plist are written beside their places
 (`*.lattice-new`) and compared with what they should be before the service
 stops, so a full disk leaves the running install as it is. When the service
 then does not start, or is not up after three seconds, the installer puts the
-old files back, starts them and ends with an error.
+old files back, starts them and ends with an error. A closed terminal or pipe
+stops neither the change nor the way back.
 
 `LATTICE_HOME` (default `/opt/lattice`) belongs to root with mode 0750 after
 every run, unless `LATTICE_AGENT_RUN_USER` is set.

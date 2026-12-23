@@ -987,7 +987,15 @@ if [ -f "$SVC_STATE" ]; then
   if [ "$bad" = late ] && [ "$((clock - $(cat "$SVC_STATE")))" -ge 20 ]; then pid=200; fi
 fi
 case "$1" in
-  stop|bootout|unload) rm -f "$SVC_STATE" ;;
+  stop|bootout|unload)
+    # SVC_GONE=pipe waits until nobody reads the installer's output any more,
+    # and SVC_GONE=terminal also hangs up the installer's process group.
+    if [ -n "${SVC_GONE:-}" ] && [ ! -e "$SVC_STATE.told" ]; then
+      while [ ! -e "$SVC_STATE.closed" ]; do /bin/sleep 0.05; done
+      : >"$SVC_STATE.told"
+      if [ "$SVC_GONE" = terminal ]; then trap '' HUP; kill -HUP 0; fi
+    fi
+    rm -f "$SVC_STATE" ;;
   enable|bootstrap|load)
     [ "$bad" != start ] || { echo "the fake service does not start" >&2; exit 1; }
     [ -f "$SVC_STATE" ] || echo "$clock" >"$SVC_STATE" ;;
@@ -1014,8 +1022,9 @@ keep_fail() {
   cat "$KEEP_TMP/$1/install.log" >&2
   exit 1
 }
-# run_keep NAME BIN [VAR=value ...]: run the installer over $KEEP_TMP/NAME.
-run_keep() {
+# keep_cmd NAME BIN [VAR=value ...]: the installer over $KEEP_TMP/NAME, in a
+# process group of its own when KEEP_GROUP names a command that makes one.
+keep_cmd() {
   keep_home="$KEEP_TMP/$1"
   keep_bin="$2"
   shift 2
@@ -1026,8 +1035,9 @@ run_keep() {
     LATTICE_HOME="$keep_home" LATTICE_AGENT_SERVICE="lattice-agent-test-$$" \
     LATTICE_AGENT_UNIT="$keep_home/agent.service" LATTICE_AGENT_PLIST="$keep_home/agent.plist" \
     LATTICE_AGENT_SHA256="linux/amd64=$GOOD_SHA darwin/arm64=$GOOD_SHA" LATTICE_AGENT_SOURCES="$REL" \
-    "$@" "$INSTALL_SH" "${KEEP_INSTALLER:-$ROOT/scripts/install.sh}" >"$keep_home/install.log" 2>&1 </dev/null
+    "$@" ${KEEP_GROUP:+"$KEEP_GROUP"} "$INSTALL_SH" "${KEEP_INSTALLER:-$ROOT/scripts/install.sh}"
 }
+run_keep() { keep_cmd "$@" >"$KEEP_TMP/$1/install.log" 2>&1 </dev/null; }
 # run_systemd is run_keep in the systemd form.
 run_systemd() {
   KEEP_INSTALLER="$SYSTEMD_SH"
@@ -1482,6 +1492,26 @@ expect_no_leftovers() {
   if ls -A "$KEEP_TMP/$1" | grep -q lattice-new; then keep_fail "$1" "a new file was left behind"; fi
   if ls -A "$KEEP_TMP/$1" | grep -q lattice-old; then keep_fail "$1" "an old file was left behind"; fi
 }
+# run_gone NAME BIN HOW [VAR=value ...]: a run whose output nobody reads from
+# the moment the service stops. Its exit status is in gone_rc.
+NEW_GROUP="$KEEP_TMP/new-group"
+if command -v setsid >/dev/null 2>&1; then
+  printf '#!/usr/bin/env sh\nexec setsid "$@"\n' >"$NEW_GROUP"
+else
+  printf '#!/usr/bin/env perl\nsetpgrp(0, 0) or die; exec @ARGV or die;\n' >"$NEW_GROUP"
+fi
+chmod +x "$NEW_GROUP"
+run_gone() {
+  gone_name="$1"
+  gone_bin="$2"
+  gone_how="$3"
+  shift 3
+  KEEP_GROUP="$NEW_GROUP"
+  { gone_rc=0; keep_cmd "$gone_name" "$gone_bin" SVC_GONE="$gone_how" "$@" 2>&1 </dev/null || gone_rc=$?; echo "$gone_rc" >"$KEEP_TMP/$gone_name.rc"; } | \
+    sh -c 'sed "/moving the new files in place/q" >"$1"; exec <&-; : >"$2"' sh "$KEEP_TMP/$gone_name/install.log" "$KEEP_TMP/$gone_name.svc.closed"
+  unset KEEP_GROUP
+  gone_rc="$(cat "$KEEP_TMP/$gone_name.rc")"
+}
 FULL_BIN="$KEEP_TMP/full-bin"
 mkdir -p "$FULL_BIN"
 # A disk that is full when FULL_AT is copied: a truncated file, reported as an
@@ -1511,6 +1541,21 @@ for manager in mac systemd; do
     grep -Fq "the previous install is back and running" "$KEEP_TMP/$name/install.log" || keep_fail "$name" "it does not say what runs now"
     # The last start comes after the last stop.
     case "$(grep -E "^$stop|enable|bootstrap" "$KEEP_TMP/$name/svc.calls" | tail -1)" in *enable*|*bootstrap*) ;; *) keep_fail "$name" "the old service was not started" ;; esac
+  done
+  # The way back needs no terminal and no reader, and neither does the way on.
+  for how in pipe terminal; do
+    name="gone-$how-$manager"
+    old_install "$name"
+    run_gone "$name" "$keep_path" "$how" SVC_HOW=start SVC_FAILS="$KEEP_TMP/$name/lattice-agent"
+    [ "$gone_rc" != 0 ] || keep_fail "$name" "a failed start is reported as an install"
+    expect_old_files "$name"
+    [ -f "$KEEP_TMP/$name.svc" ] || keep_fail "$name" "the old service was not started"
+    old_install "$name-good"
+    run_gone "$name-good" "$keep_path" "$how"
+    [ "$gone_rc" = 0 ] || keep_fail "$name-good" "the install failed ($gone_rc)"
+    cmp -s "$KEEP_TMP/$name-good/lattice-agent" "$FIX/good" || keep_fail "$name-good" "the new binary is not in place"
+    [ -f "$KEEP_TMP/$name-good.svc" ] || keep_fail "$name-good" "the new service was not started"
+    expect_no_leftovers "$name-good"
   done
   old_install "dead-$manager"
   if run_keep "dead-$manager" "$keep_path" SVC_HOW=start SVC_FAILS=always; then keep_fail "dead-$manager" "a failed start is reported as an install"; fi
