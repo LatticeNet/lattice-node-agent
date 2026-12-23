@@ -16,9 +16,9 @@ import (
 // A node is frozen by hand while a file named freeze exists in the agent's
 // home or in the directory of the running binary: the agent starts no task,
 // discovery script or terminal, closes the open terminals and goes on
-// reporting. Only the file's presence counts, never its content; a directory
-// or a program of that name is something else and does not count. The agent
-// looks before every start, so neither the freeze nor its end needs a
+// reporting. Only the file's presence counts, never its content or mode, and
+// a link counts even when it leads nowhere; a directory of that name is
+// something else and does not count. The agent looks before every start, so neither the freeze nor its end needs a
 // restart. A task that is already running finishes, and what runs on the node
 // outside the agent, revert timers included, is not touched.
 
@@ -61,11 +61,14 @@ func (f *freezeSwitch) frozen() bool {
 	frozen, note := false, ""
 	for _, path := range f.paths {
 		info, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			info, err = os.Lstat(path) // a link that leads nowhere is there
+		}
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
-		if err == nil && (!info.Mode().IsRegular() || info.Mode()&0o111 != 0) {
-			note = fmt.Sprintf("%s is a directory or a program, not a freeze file; it does not count", path)
+		if err == nil && info.IsDir() {
+			note = fmt.Sprintf("%s is a directory, not a freeze file; it does not count", path)
 			continue
 		}
 		frozen, note = true, fmt.Sprintf("%s exists; starting no task, script or terminal", path)

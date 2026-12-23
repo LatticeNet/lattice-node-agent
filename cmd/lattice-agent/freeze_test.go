@@ -74,7 +74,7 @@ func captureLog(t *testing.T, fn func()) string {
 	return out.String()
 }
 
-func TestOnlyAPlainFileFreezes(t *testing.T) {
+func TestEveryFileFreezesAndADirectoryDoesNot(t *testing.T) {
 	dir := t.TempDir()
 	program := filepath.Join(dir, "program")
 	if err := os.WriteFile(program, nil, 0o755); err != nil {
@@ -91,8 +91,11 @@ func TestOnlyAPlainFileFreezes(t *testing.T) {
 		"file":              {func(p string) error { return os.WriteFile(p, nil, 0o644) }, true},
 		"link to a file":    {func(p string) error { return os.Symlink(plain, p) }, true},
 		"directory":         {func(p string) error { return os.Mkdir(p, 0o755) }, false},
-		"program":           {func(p string) error { return os.WriteFile(p, nil, 0o755) }, false},
-		"link to a program": {func(p string) error { return os.Symlink(program, p) }, false},
+		"program":           {func(p string) error { return os.WriteFile(p, nil, 0o755) }, true},
+		"link to a program": {func(p string) error { return os.Symlink(program, p) }, true},
+		"link to nothing":   {func(p string) error { return os.Symlink(filepath.Join(dir, "absent"), p) }, true},
+		"link to itself":    {func(p string) error { return os.Symlink(p, p) }, true},
+		"link to directory": {func(p string) error { return os.Symlink(dir, p) }, false},
 	} {
 		home := t.TempDir()
 		path := filepath.Join(home, freezeFileName)
@@ -106,7 +109,7 @@ func TestOnlyAPlainFileFreezes(t *testing.T) {
 			}
 			sw.frozen()
 		})
-		if strings.Count(text, path) != 1 {
+		if strings.Count(text, "\n") != 1 || !strings.Contains(text, path) {
 			t.Errorf("%s: the log does not name it once: %q", name, text)
 		}
 	}

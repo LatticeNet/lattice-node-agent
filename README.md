@@ -448,9 +448,9 @@ missing checksum manifest aborts the install before the binary is written.
   (`/opt/lattice/freeze` when the agent's environment does not set it), and
   `freeze` in the directory of the running binary. On Linux, where the binary
   is started through a symlink, that is the directory of the link's target.
-  Only a regular file that is not executable counts, as `touch` makes it: a
-  directory or a program named `freeze` does not freeze the node. The agent's
-  log names the file it found, and the other one when the first is removed.
+  Any file of that name counts, an executable one and a link that leads
+  nowhere included; only a directory does not. The agent's log names what it
+  found, and the other one when the first is removed.
   While a file exists the agent starts no task, IP discovery script or
   terminal, and closes open terminals within about a second. It goes on
   reporting, and hello and heartbeat carry `frozen`. A task that is already
