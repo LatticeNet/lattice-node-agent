@@ -259,16 +259,29 @@ detect_systemd_install() {
   done
 }
 
-# carried_keys names every LATTICE_* setting found in the existing install.
+# carried_keys names every LATTICE_* and proxy setting found in the existing
+# install.
 # The value of KEY, which may be empty, is in the shell variable carried_KEY,
 # apart from the installer's own variables: a setting this installer does not
 # know is written back as it was and changes nothing here.
 carried_keys=""
 
-# carry_settings TEXT NAME remembers each LATTICE_* setting in TEXT, the lines
-# of an env file, that no source before it had. NAME is for messages.
+# not_kept FILE NAMES warns about what a run does not write back. Names only: a
+# value may be secret.
+not_kept() {
+  [ "$action" != "install" ] || [ -z "$2" ] || log "warning: not kept from $1:$2"
+}
+
+# carry_settings TEXT NAME remembers each LATTICE_* and proxy setting in TEXT,
+# the lines of an env file, that no source before it had, and names the others.
+# NAME is for messages.
 carry_settings() {
-  for key in $(printf '%s\n' "$1" | sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\(LATTICE_[A-Za-z0-9_]*\)=.*/\2/p' | sort -u); do
+  others=""
+  for key in $(printf '%s\n' "$1" | sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' | sort -u); do
+    case "$key" in
+      LATTICE_*|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy) ;;
+      *) others="$others $key"; continue ;;
+    esac
     case " $carried_keys " in *" $key "*) continue ;; esac
     found="$(setting_in "$1" "$key")"
     if [ -z "$found" ]; then
@@ -281,16 +294,58 @@ carry_settings() {
     eval "carried_$key=\${found%.}"
     carried_keys="$carried_keys $key"
   done
+  not_kept "$2" "$others"
 }
 
-# plist_settings FILE prints the LATTICE_* entries of a launchd plist as env
+# On systemd the agent has the env file as systemd reads it, which differs from
+# the shell: "$" is a plain character, and a value without quotes runs to the
+# end of its line, a backslash standing for the character after it. as_systemd
+# rewrites such lines so that the shell reads the same value. A value that
+# mixes quotes is left as it is.
+as_systemd() {
+  awk -v q="'" '
+    function plain(v) { gsub(q, q "\\" q q, v); return q v q }
+    /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=/ {
+      at = index($0, "=")
+      name = substr($0, 1, at)
+      value = substr($0, at + 1)
+      sub(/^[ \t]+/, "", value)
+      sub(/[ \t]+$/, "", value)
+      if (value ~ /^"[^"\\]*"$/) { print name plain(substr(value, 2, length(value) - 2)); next }
+      if (value !~ /["]/ && index(value, q) == 0 && value !~ /\\$/) {
+        out = ""
+        while ((at = index(value, "\\")) > 0) {
+          out = out substr(value, 1, at - 1) substr(value, at + 1, 1)
+          value = substr(value, at + 2)
+        }
+        print name plain(out value)
+        next
+      }
+    }
+    { print }'
+}
+
+# unit_settings FILE prints the variables a systemd unit sets, one plain
+# assignment to a line, as env file lines.
+unit_settings() {
+  awk -v q="'" '
+    { sub(/\r$/, "") }
+    /^Environment=/ {
+      value = substr($0, 13)
+      if (value ~ /^"[^"\\%]*"$/) value = substr(value, 2, length(value) - 2)
+      else if (value ~ /["\\% \t]/ || index(value, q)) next
+      if (index(value, q) == 0 && match(value, /^[A-Za-z_][A-Za-z0-9_]*=/)) print substr(value, 1, RLENGTH) q substr(value, RLENGTH + 1) q
+    }' "$1"
+}
+
+# plist_settings FILE prints the LATTICE_* and proxy entries of a launchd plist as env
 # file lines, whether each key and value share a line (as this installer writes
 # them) or not (as plutil and PlistBuddy do).
 plist_settings() {
   awk -v q="'" '
     { sub(/\r$/, ""); text = text $0 "\n" }
     END {
-      while (match(text, /<key>LATTICE_[A-Za-z0-9_]*<\/key>[ \t\n]*<string\/?>/)) {
+      while (match(text, /<key>(LATTICE_[A-Za-z0-9_]*|HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy)<\/key>[ \t\n]*<string\/?>/)) {
         head = substr(text, RSTART, RLENGTH)
         text = substr(text, RSTART + RLENGTH)
         key = substr(head, 6, index(head, "</key>") - 6)
@@ -312,6 +367,55 @@ plist_settings() {
     }' "$1"
 }
 
+# plist_others FILE CARRIED prints the names of what this installer does not
+# write into a plist: keys, and the arguments after the program.
+plist_others() {
+  awk -v carried=" $2 Label ProgramArguments EnvironmentVariables RunAtLoad KeepAlive StandardOutPath StandardErrorPath " '
+    { sub(/\r$/, ""); text = text $0 "\n" }
+    END {
+      rest = text
+      while (match(rest, /<key>[^<]*<\/key>/)) {
+        key = substr(rest, RSTART + 5, RLENGTH - 11)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (index(carried, " " key " ") == 0) printf " %s", key
+      }
+      if (!match(text, /<key>ProgramArguments<\/key>[ \t\n]*<array>/)) exit
+      rest = substr(text, RSTART + RLENGTH)
+      rest = substr(rest, 1, index(rest, "</array>") - 1)
+      for (n = 1; match(rest, /<string>[^<]*<\/string>/); n++) {
+        value = substr(rest, RSTART + 8, RLENGTH - 17)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (n == 1) continue
+        sub(/=.*/, "", value)
+        printf " argument %s", (value ~ /^-/ ? value : "(a value)")
+      }
+    }' "$1"
+}
+
+# unit_others OLD NEW CARRIED prints the names of the lines of a unit or init
+# script OLD that NEW does not have.
+unit_others() {
+  awk -v carried=" $3 " '
+    { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+    FILENAME == ARGV[1] { kept[$0] = 1; next }
+    $0 == "" || /^[#;]/ || ($0 in kept) { next }
+    /^ExecStart=/ {
+      for (i = 2; i <= NF; i++) { name = $i; sub(/=.*/, "", name); printf " argument %s", (name ~ /^-/ ? name : "(a value)") }
+      next
+    }
+    /^Environment=/ {
+      name = substr($0, 13)
+      several = name !~ /^"[^"]*"$/ && name ~ /[" \t]/
+      sub(/^["\047]/, "", name)
+      sub(/=.*/, "", name)
+      if (several || index(carried, " " name " ") == 0) printf " Environment=%s%s", name, (several ? " and others on its line" : "")
+      next
+    }
+    /^export [A-Za-z_][A-Za-z0-9_]*/ { name = $2; sub(/=.*/, "", name); printf " %s", name; next }
+    match($0, /^[A-Za-z_][A-Za-z0-9_-]*/) { printf " %s", substr($0, 1, RLENGTH); next }
+    { printf " (a line without a name)" }' "$2" "$1"
+}
+
 # load_plist_settings carries the settings of an installed launchd service.
 # launchd reads the plist and not the env file, so the plist is the source of
 # every setting it has, the server and the node's identity included.
@@ -323,12 +427,16 @@ load_plist_settings() {
   plist_text="$(plist_settings "$plist_path")" || die "cannot read the settings in $plist_path"
   log "loading existing settings -> $plist_path"
   carry_settings "$plist_text" "$plist_path"
+  not_kept "$plist_path" "$(plist_others "$plist_path" "$carried_keys")"
 }
 
 # load_env_settings FILE carries the settings of an env file that the plist
 # does not have. On Linux and FreeBSD there is no plist and it has them all.
 load_env_settings() {
   env_text="$(awk '{ sub(/\r$/, ""); print }' "$1")" || die "cannot read $1"
+  if [ "$os" = "linux" ] && have systemctl && [ -d /run/systemd/system ]; then
+    env_text="$(printf '%s\n' "$env_text" | as_systemd)" || die "cannot read $1"
+  fi
   log "loading existing credentials/config -> $1"
   differs=""
   for key in LATTICE_NODE_ID LATTICE_NODE_TOKEN; do
@@ -383,6 +491,10 @@ load_existing_config() {
     load_env_settings "$candidate"
     break
   done
+  # A variable in the unit counts after the env file, as systemd has it.
+  if [ "$os" = "linux" ] && [ "$action" = "install" ] && [ -f "$unit_path" ]; then
+    carry_settings "$(unit_settings "$unit_path" | grep -E '^(LATTICE_|HTTPS?_PROXY=|NO_PROXY=|https?_proxy=|no_proxy=)')" "$unit_path"
+  fi
   adopt_home
   [ -n "$bin_path" ] || bin_path="$LATTICE_HOME/lattice-agent"
 
@@ -430,8 +542,20 @@ refuse_line_breaks() {
   refuse_line_break LATTICE_LOG_STATE_DIR "$state_dir"
   for key in $known_keys $carried_keys; do
     case "$key" in LATTICE_SERVER|LATTICE_NODE_ID|LATTICE_NODE_TOKEN|LATTICE_HOME|LATTICE_LOG_STATE_DIR) continue ;; esac
-    eval "refuse_line_break $key \"\${$key:-\${carried_$key:-}}\""
+    effective_value "$key"
+    refuse_line_break "$key" "$value"
   done
+}
+
+# effective_value KEY sets value to what is written for a setting without a
+# line of its own below. A proxy variable of this shell is for the download and
+# does not replace the one of the install.
+value=""
+effective_value() {
+  case "$1" in
+    LATTICE_*) eval "value=\${$1:-\${carried_$1:-}}" ;;
+    *) eval "value=\${carried_$1:-}" ;;
+  esac
 }
 
 detect_systemd_install
@@ -560,6 +684,16 @@ check_directories() {
   check_linechain_txn_dir
 }
 
+# check_target NAME PATH: a new file can be written beside PATH.
+check_target() {
+  target_dir="${2%/*}"
+  case "$2" in /*) ;; *) die "$1 must be an absolute path" ;; esac
+  [ ! -d "$2" ] || die "$1 is a directory: $2"
+  [ "$target_dir" != "${LATTICE_HOME%/}" ] || return 0 # made when it is missing
+  [ -d "${target_dir:-/}" ] || die "$1: the directory $target_dir does not exist"
+  [ -w "${target_dir:-/}" ] || die "$1: the directory $target_dir is not writable"
+}
+
 prepare_directories() {
   if [ ! -d "$LATTICE_HOME" ]; then
     log "creating $LATTICE_HOME ..."
@@ -673,14 +807,44 @@ svc_restart() {
   esac
 }
 
-# install_binary installs with mode 0755: through install(1) where there is
-# one, cp + chmod + mv on BusyBox systems (OpenWrt) that ship without it.
-install_binary() {
-  if have install; then
-    install -m 0755 "$1" "$2"
-  else
-    cp "$1" "$2.new" && chmod 0755 "$2.new" && mv -f "$2.new" "$2"
-  fi
+# svc_start enables and starts the service and fails when it does not stay up.
+# It runs where set -e does not apply, so every step is checked.
+svc_start() {
+  case "$kind" in
+    systemd)
+      systemctl daemon-reload || return 1
+      systemctl reset-failed "$service_name" 2>/dev/null || true
+      systemctl enable --now "$service_name" || return 1
+      sleep 3
+      systemctl is-active --quiet "$service_name" || return 1
+      ;;
+    openrc)
+      rc-update add "$service_name" default || return 1
+      rc-service "$service_name" restart || return 1
+      sleep 3
+      rc-service "$service_name" status >/dev/null || return 1
+      ;;
+    procd)
+      "$procd_path" enable || return 1
+      "$procd_path" restart || return 1
+      sleep 3
+      ! ubus call service list "{\"name\":\"$service_name\"}" 2>/dev/null | grep -q '"running": false' || return 1
+      ;;
+    launchd)
+      # bootout returns before the old process is gone, and bootstrap fails
+      # until it is.
+      waited=0
+      while [ "$waited" -lt 25 ] && launchctl print "system/$plist_label" >/dev/null 2>&1; do
+        sleep 1
+        waited=$((waited + 1))
+      done
+      launchctl bootstrap system "$plist_path" 2>/dev/null || launchctl load -w "$plist_path" || return 1
+      sleep 3
+      svc_state="$(launchctl print "system/$plist_label" 2>/dev/null)" || return 1
+      svc_state="$(printf '%s\n' "$svc_state" | sed -n 's/^[[:space:]]*state = //p' | sed -n '1p')"
+      [ -z "$svc_state" ] || [ "$svc_state" = "running" ] || return 1
+      ;;
+  esac
 }
 
 # ---- status / restart --------------------------------------------------------
@@ -903,11 +1067,35 @@ kind="$(svc_kind)"
 if [ -n "$run_user" ] && [ "$kind" != "systemd" ]; then
   die "LATTICE_AGENT_RUN_USER is supported only for systemd installs"
 fi
-[ -z "$run_user" ] || validate_account_name "$run_user" "LATTICE_AGENT_RUN_USER"
+if [ -n "$run_user" ]; then
+  validate_account_name "$run_user" "LATTICE_AGENT_RUN_USER"
+  # As prepare_service_identity settles it; the unit names it before that runs.
+  [ -n "$run_group" ] || run_group="$(id -gn "$run_user" 2>/dev/null || printf '%s' "$run_user")"
+fi
+case "$kind" in
+  systemd) service_file="$unit_path" ;;
+  openrc)  service_file="$openrc_path" ;;
+  procd)   service_file="$procd_path" ;;
+  launchd) service_file="$plist_path" ;;
+  *)       service_file="" ;;
+esac
+check_target LATTICE_AGENT_BIN "$bin_path"
+check_target LATTICE_AGENT_ENV "$env_path"
+[ -z "$service_file" ] || check_target "the service file" "$service_file"
 
 # ---- download + verify + install binary ------------------------------------
 tmp_dir="$(mktemp -d)"
-trap 'rm -rf "$tmp_dir"' EXIT
+keepalive_dropin=""
+cleanup_install() {
+  rm -rf "$tmp_dir"
+  rm -f "$bin_path.lattice-new" "$env_path.lattice-new"
+  [ -z "$service_file" ] || rm -f "$service_file.lattice-new"
+  [ -z "$keepalive_dropin" ] || rm -f "$keepalive_dropin.lattice-new"
+}
+trap cleanup_install EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 part="$tmp_dir/$artifact"
 if [ -n "$expected_sha" ]; then
   log "expected sha256 for $platform from LATTICE_AGENT_SHA256: $expected_sha"
@@ -988,15 +1176,6 @@ if [ "$fetch_ok" != 1 ]; then
 fi
 ok "checksum verified (sha256 $expected_sha)"
 
-# The binary is verified: from here on the install may change.
-prepare_service_identity
-prepare_directories
-
-# Upgrade in place: stop a running instance before replacing the binary.
-svc_stop
-install_binary "$tmp_dir/$artifact" "$bin_path"
-ok "installed binary -> $bin_path"
-
 # ---- env file (0600; holds the token, NOT passed on the command line) ------
 quote_env() { printf "%s" "$1" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/"; }
 xml_escape() {
@@ -1007,8 +1186,14 @@ xml_escape() {
     -e 's/"/\&quot;/g' \
     -e "s/'/\&apos;/g"
 }
+# Every file is written in $tmp_dir first, then copied beside its place, and
+# moved there only while the service is stopped.
+new_env="$tmp_dir/env"
+new_service="$tmp_dir/service"
+new_dropin="$tmp_dir/dropin"
+saved_umask="$(umask)"
 umask 077
-cat >"$env_path" <<EOF
+cat >"$new_env" <<EOF || die "cannot write to $tmp_dir"
 LATTICE_HOME=$(quote_env "$LATTICE_HOME")
 LATTICE_SERVER=$(quote_env "$server")
 LATTICE_NODE_ID=$(quote_env "$node_id")
@@ -1051,28 +1236,25 @@ LATTICE_WG_RERESOLVE_INTERVAL=$(quote_env "${LATTICE_WG_RERESOLVE_INTERVAL:-}")
 LATTICE_LEVEL=$(quote_env "${LATTICE_LEVEL-open}")
 LATTICE_ACCEPT_PUSHED_FALLBACKS=$(quote_env "${LATTICE_ACCEPT_PUSHED_FALLBACKS-0}")
 EOF
-# Every other LATTICE_* setting of the existing install, as it was. A value
+# Every other setting carried from the existing install, as it was. A value
 # given to this run wins, as it does for the settings above.
 kept_keys=""
-kept_value=""
 for key in $carried_keys; do
-  if grep -q "^$key=" "$env_path"; then continue; fi
-  eval "kept_value=\${$key:-\$carried_$key}"
-  printf '%s=%s\n' "$key" "$(quote_env "$kept_value")" >>"$env_path"
-  eval "carried_$key=\$kept_value"
+  if grep -q "^$key=" "$new_env"; then continue; fi
+  effective_value "$key"
+  printf '%s=%s\n' "$key" "$(quote_env "$value")" >>"$new_env" || die "cannot write to $tmp_dir"
   kept_keys="$kept_keys $key"
 done
 [ -z "$kept_keys" ] || log "kept existing settings:$kept_keys"
 kept_plist_entries() {
   for key in $kept_keys; do
-    eval "kept_value=\$carried_$key"
-    printf '    <key>%s</key><string>%s</string>\n' "$key" "$(xml_escape "$kept_value")"
+    effective_value "$key"
+    printf '    <key>%s</key><string>%s</string>\n' "$key" "$(xml_escape "$value")"
   done
 }
-chmod 0600 "$env_path"
-ok "wrote env -> $env_path"
 
-# ---- register + start the boot service -------------------------------------
+# ---- the boot service ------------------------------------------------------
+service_mode=0644
 case "$kind" in
   systemd)
     unit_identity=""
@@ -1080,7 +1262,7 @@ case "$kind" in
       unit_identity="User=$run_user
 Group=$run_group"
     fi
-    cat >"$unit_path" <<EOF
+    cat >"$new_service" <<EOF || die "cannot write to $tmp_dir"
 [Unit]
 Description=Lattice node agent
 After=network-online.target
@@ -1108,23 +1290,13 @@ EOF
     # Agent updates write the same file.
     keepalive_dropin_dir="/etc/systemd/system/${service_name}.service.d"
     keepalive_dropin="$keepalive_dropin_dir/10-lattice-keepalive.conf"
-    if "$bin_path" -compat-json 2>/dev/null | grep -Fq '"sd-notify-v1"'; then
-      mkdir -p "$keepalive_dropin_dir"
-      cat >"$keepalive_dropin" <<EOF
+    cat >"$new_dropin" <<EOF || die "cannot write to $tmp_dir"
 # Written by the Lattice agent installer or an agent update.
 [Service]
 NotifyAccess=main
 RuntimeDirectory=$service_name
 RuntimeDirectoryMode=0700
 EOF
-      ok "keepalive drop-in -> $keepalive_dropin"
-    else
-      rm -f "$keepalive_dropin"
-    fi
-    systemctl daemon-reload
-    systemctl enable --now "$service_name"
-    ok "systemd service enabled (boot autostart) + started"
-    systemctl --no-pager --lines=15 status "$service_name" || true
     ;;
   openrc)
     # supervise-daemon restarts a crashed agent, as systemd's Restart=always
@@ -1137,7 +1309,7 @@ respawn_max=0'
     else
       openrc_supervision='command_background=true'
     fi
-    cat >"$openrc_path" <<EOF
+    cat >"$new_service" <<EOF || die "cannot write to $tmp_dir"
 #!/sbin/openrc-run
 name="lattice-agent"
 command="$bin_path"
@@ -1148,17 +1320,14 @@ error_log="$state_dir/agent.log"
 start_pre() { set -a; . "$env_path"; set +a; }
 depend() { need net; }
 EOF
-    chmod +x "$openrc_path"
-    rc-update add "$service_name" default
-    rc-service "$service_name" restart
-    ok "openrc service added (boot autostart) + started"
+    service_mode=0755
     ;;
   procd)
     # OpenWrt: procd respawns a crashed agent (respawn retry 0 is unlimited)
     # and sends its output to logd, which keeps it in RAM instead of wearing
     # the flash. The token stays in the 0600 env file: the command line names
     # only the env file and the binary.
-    cat >"$procd_path" <<EOF
+    cat >"$new_service" <<EOF || die "cannot write to $tmp_dir"
 #!/bin/sh /etc/rc.common
 # Written by the Lattice agent installer.
 USE_PROCD=1
@@ -1174,16 +1343,13 @@ start_service() {
 	procd_close_instance
 }
 EOF
-    chmod +x "$procd_path"
-    "$procd_path" enable
-    "$procd_path" restart
-    ok "procd service enabled (boot autostart) + started"
+    service_mode=0755
     ;;
   launchd)
     # launchd: token lives in EnvironmentVariables (plist is 0600), not argv.
     # Every value is XML-escaped so enrollment commands with URL query
     # delimiters or generated token punctuation cannot corrupt the plist.
-    cat >"$plist_path" <<EOF
+    cat >"$new_service" <<EOF || die "cannot write to $tmp_dir"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1238,15 +1404,108 @@ $(kept_plist_entries)
 </dict>
 </plist>
 EOF
-    chmod 0600 "$plist_path"
-    launchctl bootout system "$plist_path" 2>/dev/null || true
-    launchctl bootstrap system "$plist_path" 2>/dev/null || launchctl load -w "$plist_path"
-    ok "launchd daemon installed (RunAtLoad boot autostart) + started"
-    ;;
-  none)
-    die "no supported service manager found (need systemd, openrc, procd, or launchd). Binary is at $bin_path; run it manually with the env in $env_path."
+    service_mode=0600
     ;;
 esac
+if [ "$kind" != launchd ] && [ -n "$service_file" ] && [ -f "$service_file" ]; then
+  not_kept "$service_file" "$(unit_others "$service_file" "$new_service" "$carried_keys")"
+fi
+
+# ---- new files beside their places -----------------------------------------
+# Nothing the running service uses changes until all of them are complete.
+same_file() { [ -f "$2" ] && [ "$(sha256_file "$1")" = "$(sha256_file "$2")" ]; }
+
+# stage_file NEW PLACE MODE puts a complete copy of NEW beside PLACE.
+stage_file() {
+  rm -f "$2.lattice-new"
+  { cp "$1" "$2.lattice-new" && chmod "$3" "$2.lattice-new" && same_file "$1" "$2.lattice-new"; } || \
+    die "cannot write a complete $2.lattice-new (is the disk full?); the running install is unchanged"
+}
+
+if [ ! -d "$LATTICE_HOME" ]; then
+  log "creating $LATTICE_HOME ..."
+  mkdir -p "$LATTICE_HOME" || die "cannot create $LATTICE_HOME (insufficient permissions?)"
+fi
+stage_file "$tmp_dir/$artifact" "$bin_path" 0755
+stage_file "$new_env" "$env_path" 0600
+if [ -z "$run_user" ]; then
+  chown 0:0 "$env_path.lattice-new" || die "cannot make root the owner of $env_path"
+fi
+[ -z "$service_file" ] || stage_file "$new_service" "$service_file" "$service_mode"
+if [ -n "$keepalive_dropin" ]; then
+  if "$bin_path.lattice-new" -compat-json 2>/dev/null | grep -Fq '"sd-notify-v1"'; then
+    mkdir -p "$keepalive_dropin_dir" || die "cannot create $keepalive_dropin_dir"
+    stage_file "$new_dropin" "$keepalive_dropin" 0644
+  fi
+fi
+umask "$saved_umask"
+
+prepare_service_identity
+prepare_directories
+{ same_file "$tmp_dir/$artifact" "$bin_path.lattice-new" && same_file "$new_env" "$env_path.lattice-new"; } || \
+  die "the new files changed after they were written; the running install is unchanged"
+
+# ---- swap ------------------------------------------------------------------
+# put_in_place and put_back only rename, so they need no space. moved holds
+# the names whose old file is already set aside, or never was there.
+moved=""
+had_old=0
+put_in_place() {
+  rm -f "$2.lattice-old" || return 1
+  if [ -e "$2" ] || [ -L "$2" ]; then
+    mv -f "$2" "$2.lattice-old" || return 1
+    case "$1" in binary|service) had_old=1 ;; esac
+  fi
+  moved="$moved $1"
+  [ ! -e "$2.lattice-new" ] || mv -f "$2.lattice-new" "$2" || return 1
+}
+put_back() {
+  case " $moved " in *" $1 "*) ;; *) return 0 ;; esac
+  if [ -e "$2.lattice-old" ] || [ -L "$2.lattice-old" ]; then mv -f "$2.lattice-old" "$2"; else rm -f "$2"; fi
+}
+drop_old() { rm -f "$2.lattice-old"; }
+# each_file FUNCTION calls it with the name and place of every file.
+each_file() {
+  each_rc=0
+  "$1" binary "$bin_path" || each_rc=1
+  "$1" env "$env_path" || each_rc=1
+  [ -z "$service_file" ] || "$1" service "$service_file" || each_rc=1
+  [ -z "$keepalive_dropin" ] || "$1" dropin "$keepalive_dropin" || each_rc=1
+  return "$each_rc"
+}
+
+# A closed terminal or Ctrl-C must not end the run between stop and start.
+trap : HUP INT TERM
+log "stopping the service and moving the new files in place ..."
+svc_stop
+if ! each_file put_in_place; then
+  start_failed="the new files could not be moved in place"
+elif ! svc_start; then
+  start_failed="the new version did not start"
+else
+  start_failed=""
+fi
+if [ -n "$start_failed" ] && [ "$had_old" = 0 ]; then
+  die "$start_failed; its files are under $LATTICE_HOME"
+fi
+if [ -n "$start_failed" ]; then
+  log "$start_failed; putting the previous install back ..."
+  svc_stop
+  each_file put_back || die "$start_failed, and the previous files could not all be put back; they end in .lattice-old"
+  if svc_start; then die "$start_failed; the previous install is back and running"; fi
+  die "$start_failed; the previous install is back but did not start either"
+fi
+each_file drop_old || true
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ok "installed binary -> $bin_path"
+ok "wrote env -> $env_path"
+if [ "$kind" = none ]; then
+  die "no supported service manager found (need systemd, openrc, procd, or launchd). Binary is at $bin_path; run it manually with the env in $env_path."
+fi
+ok "$kind service enabled (boot autostart) + started"
+[ "$kind" != systemd ] || systemctl --no-pager --lines=15 status "$service_name" || true
 
 echo
 ok "lattice-agent ${version} installed under $LATTICE_HOME for node ${node_id}"

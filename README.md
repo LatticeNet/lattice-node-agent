@@ -378,6 +378,10 @@ wins over the env file on a later run) and restart the agent. launchd reads a
 changed plist only after `launchctl bootout system <plist>` and
 `launchctl bootstrap system <plist>`; `--restart` does not reload it. A value
 given to the installer wins over the existing one, and the default comes last.
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, in capitals or small letters, are
+kept as well; those in the shell that runs the installer serve its download and
+are not written. Any other variable, unit line or program argument is not kept,
+and the installer names it, without its value, before it changes the install.
 That holds for the state and transaction directories too
 (`LATTICE_LOG_STATE_DIR`, `LATTICE_LINECHAIN_TXN_DIR`) and for `LATTICE_HOME`.
 A variable that is empty in the installer's environment counts as not given.
@@ -392,7 +396,14 @@ The installer refuses the following before it changes or downloads anything:
   unless the run gives both `LATTICE_NODE_ID` and `LATTICE_NODE_TOKEN`.
 
 Owners, modes and directories change only after the new binary is verified. A
-line the installer cannot read is named in a warning.
+line the installer cannot read is named in a warning. On systemd it reads the
+env file as systemd does.
+
+The new binary, env file and unit or plist are written beside their places
+(`*.lattice-new`) and compared with what they should be before the service
+stops, so a full disk leaves the running install as it is. When the service
+then does not start, or is not up after three seconds, the installer puts the
+old files back, starts them and ends with an error.
 
 `LATTICE_HOME` (default `/opt/lattice`) belongs to root with mode 0750 after
 every run, unless `LATTICE_AGENT_RUN_USER` is set.
