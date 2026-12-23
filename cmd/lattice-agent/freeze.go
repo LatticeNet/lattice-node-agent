@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
@@ -13,10 +14,11 @@ import (
 )
 
 // A node is frozen by hand while a file named freeze exists in the agent's
-// home or in the directory of the running binary: the agent
-// starts no task, discovery script or terminal, closes the open terminals and
-// goes on reporting. Only the file's presence counts, never its content. The
-// agent looks before every start, so neither the freeze nor its end needs a
+// home or in the directory of the running binary: the agent starts no task,
+// discovery script or terminal, closes the open terminals and goes on
+// reporting. Only the file's presence counts, never its content; a directory
+// or a program of that name is something else and does not count. The agent
+// looks before every start, so neither the freeze nor its end needs a
 // restart. A task that is already running finishes, and what runs on the node
 // outside the agent, revert timers included, is not touched.
 
@@ -33,7 +35,7 @@ var errNodeFrozen = errors.New("the node is frozen by its operator")
 // freezeSwitch looks for the freeze file. It is safe for concurrent use.
 type freezeSwitch struct {
 	paths []string
-	last  atomic.Bool
+	last  atomic.Value // string: what frozen last logged
 }
 
 // newFreezeSwitch looks in the agent's home (LATTICE_HOME, or the installer's
@@ -52,31 +54,33 @@ func newFreezeSwitch(home, executable string) *freezeSwitch {
 	return &freezeSwitch{paths: paths}
 }
 
-// frozen looks for the file now, and logs each change once. A file the agent
-// cannot look for counts as present: the operator's switch must not fail
-// silently.
+// frozen looks for the file now, and logs each change of what it finds once.
+// A file the agent cannot look for counts as present: the operator's switch
+// must not fail silently.
 func (f *freezeSwitch) frozen() bool {
-	found, lookErr := "", error(nil)
+	frozen, note := false, ""
 	for _, path := range f.paths {
-		_, err := os.Lstat(path)
+		info, err := os.Stat(path)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
-		found, lookErr = path, err
+		if err == nil && (!info.Mode().IsRegular() || info.Mode()&0o111 != 0) {
+			note = fmt.Sprintf("%s is a directory or a program, not a freeze file; it does not count", path)
+			continue
+		}
+		frozen, note = true, fmt.Sprintf("%s exists; starting no task, script or terminal", path)
+		if err != nil {
+			note = fmt.Sprintf("cannot look for %s (%v); treating the node as frozen", path, err)
+		}
 		break
 	}
-	now := found != ""
-	if f.last.Swap(now) != now {
-		switch {
-		case !now:
-			log.Printf("freeze: no file at %s; tasks, scripts and terminals may start again", strings.Join(f.paths, " or "))
-		case lookErr != nil:
-			log.Printf("freeze: cannot look for %s (%v); treating the node as frozen", found, lookErr)
-		default:
-			log.Printf("freeze: %s exists; starting no task, script or terminal", found)
+	if last, _ := f.last.Swap(note).(string); last != note {
+		if note == "" {
+			note = fmt.Sprintf("no file at %s; tasks, scripts and terminals may start again", strings.Join(f.paths, " or "))
 		}
+		log.Printf("freeze: %s", note)
 	}
-	return now
+	return frozen
 }
 
 // frozen reports whether the node is frozen right now. A config without a

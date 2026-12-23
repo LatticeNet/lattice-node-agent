@@ -435,13 +435,17 @@ missing checksum manifest aborts the install before the binary is written.
   remove it to lift, both without a restart. Two paths count, and a file at
   either freezes the node: `freeze` in `LATTICE_HOME`
   (`/opt/lattice/freeze` when the agent's environment does not set it), and
-  `freeze` in the directory of the running binary. The agent's log names the
-  file it found. While it exists the agent starts no task, IP discovery script or
+  `freeze` in the directory of the running binary. On Linux, where the binary
+  is started through a symlink, that is the directory of the link's target.
+  Only a regular file that is not executable counts, as `touch` makes it: a
+  directory or a program named `freeze` does not freeze the node. The agent's
+  log names the file it found, and the other one when the first is removed.
+  While a file exists the agent starts no task, IP discovery script or
   terminal, and closes open terminals within about a second. It goes on
   reporting, and hello and heartbeat carry `frozen`. A task that is already
   running finishes, a process somebody detached from a terminal goes on, and
-  revert timers and services on the node are not touched. Only the file's
-  presence counts; if the agent cannot look for it, the node counts as frozen
+  revert timers and services on the node are not touched. The file's content
+  does not matter; if the agent cannot look for it, the node counts as frozen
   and the agent says so in its log.
 - `LATTICE_NO_EXEC=1` is the hard kill switch and overrides execution/terminal
   enablement.

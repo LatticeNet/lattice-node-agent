@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,6 +61,82 @@ func TestFreezeSwitchFollowsTheFile(t *testing.T) {
 	}
 	if newFreezeSwitch(filepath.Join(home, "absent"), "").frozen() {
 		t.Error("a missing home reads as frozen")
+	}
+}
+
+// captureLog returns what fn writes to the agent's log.
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	fn()
+	return out.String()
+}
+
+func TestOnlyAPlainFileFreezes(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "program")
+	if err := os.WriteFile(program, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(dir, "plain")
+	if err := os.WriteFile(plain, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		put  func(path string) error
+		want bool
+	}{
+		"file":              {func(p string) error { return os.WriteFile(p, nil, 0o644) }, true},
+		"link to a file":    {func(p string) error { return os.Symlink(plain, p) }, true},
+		"directory":         {func(p string) error { return os.Mkdir(p, 0o755) }, false},
+		"program":           {func(p string) error { return os.WriteFile(p, nil, 0o755) }, false},
+		"link to a program": {func(p string) error { return os.Symlink(program, p) }, false},
+	} {
+		home := t.TempDir()
+		path := filepath.Join(home, freezeFileName)
+		if err := tc.put(path); err != nil {
+			t.Fatal(err)
+		}
+		sw := newFreezeSwitch(home, "")
+		text := captureLog(t, func() {
+			if got := sw.frozen(); got != tc.want {
+				t.Errorf("%s: frozen = %v, want %v", name, got, tc.want)
+			}
+			sw.frozen()
+		})
+		if strings.Count(text, path) != 1 {
+			t.Errorf("%s: the log does not name it once: %q", name, text)
+		}
+	}
+}
+
+// With a file at both places, the log follows the one that still counts.
+func TestFreezeLogNamesTheFileThatStillCounts(t *testing.T) {
+	home, beside := t.TempDir(), t.TempDir()
+	freeze(t, home)
+	freeze(t, beside)
+	sw := newFreezeSwitch(home, filepath.Join(beside, "lattice-agent"))
+	for _, step := range []struct {
+		do     func()
+		frozen bool
+		want   string
+	}{
+		{func() {}, true, filepath.Join(home, freezeFileName) + " exists"},
+		{func() { lift(t, home) }, true, filepath.Join(beside, freezeFileName) + " exists"},
+		{func() {}, true, ""},
+		{func() { lift(t, beside) }, false, "may start again"},
+	} {
+		step.do()
+		text := captureLog(t, func() {
+			if got := sw.frozen(); got != step.frozen {
+				t.Errorf("frozen = %v, want %v", got, step.frozen)
+			}
+		})
+		if step.want == "" && text != "" || !strings.Contains(text, step.want) {
+			t.Errorf("log = %q, want %q", text, step.want)
+		}
 	}
 }
 
