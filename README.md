@@ -402,8 +402,11 @@ env file as systemd does.
 The new binary, env file and unit or plist are written beside their places
 (`*.lattice-new`) and compared with what they should be before the service
 stops, so a full disk leaves the running install as it is. When the service
-then does not start, or is not up after three seconds, the installer puts the
-old files back, starts them and ends with an error. A closed terminal or pipe
+then does not start, or does not keep one and the same process for 30 seconds,
+the installer puts the old files back, starts them and ends with an error. After
+an install that ends well the old files stay as `*.lattice-old`, with their
+modes, until the next such install; the output names them, and `--uninstall`
+removes them. A closed terminal or pipe
 stops neither the change nor the way back.
 
 During the change each installed file keeps a second name, `*.lattice-swap`,

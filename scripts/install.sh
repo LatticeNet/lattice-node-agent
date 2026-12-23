@@ -885,6 +885,42 @@ svc_run() {
   return 1
 }
 
+# svc_pid prints the process ID of the running agent, and nothing when the
+# service manager has none.
+svc_pid() {
+  case "$kind" in
+    systemd) systemctl show -p MainPID "$service_name" 2>/dev/null | sed -n 's/^MainPID=\([1-9][0-9]*\)$/\1/p' ;;
+    openrc)
+      # supervise-daemon writes its own ID and starts the agent again itself.
+      openrc_pid="$(cat "/run/${service_name}.pid" 2>/dev/null)" || return 0
+      if have supervise-daemon && have pgrep; then pgrep -P "$openrc_pid" | sed -n '1p'; elif kill -0 "$openrc_pid" 2>/dev/null; then echo "$openrc_pid"; fi ;;
+    procd) ubus call service list "{\"name\":\"$service_name\"}" 2>/dev/null | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' | sed -n '1p' ;;
+    launchd) launchctl print "system/$plist_label" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)$/\1/p' | sed -n '1p' ;;
+  esac
+}
+
+# svc_watch succeeds when the agent runs as one and the same process for 30
+# seconds. The service manager would start one that exits again, under another
+# ID. The first process has 9 seconds to appear.
+svc_watch() {
+  log "watching the service for 30 seconds ..."
+  first_pid=""
+  waited=0
+  while [ "$waited" -lt 30 ]; do
+    sleep 3
+    waited=$((waited + 3))
+    pid="$(svc_pid)" || pid=""
+    if [ -n "$first_pid" ]; then
+      [ "$pid" = "$first_pid" ] || return 1
+    elif [ -n "$pid" ]; then
+      first_pid="$pid"
+      waited=0
+    elif [ "$waited" -ge 9 ]; then
+      return 1
+    fi
+  done
+}
+
 # svc_start enables and starts the service and fails when it does not stay up.
 # It runs where set -e does not apply, so every step is checked.
 svc_start() {
@@ -893,20 +929,14 @@ svc_start() {
       svc_run systemctl daemon-reload || return 1
       systemctl reset-failed "$service_name" 2>/dev/null || true
       svc_run systemctl enable --now "$service_name" || return 1
-      sleep 3
-      systemctl is-active --quiet "$service_name" || return 1
       ;;
     openrc)
       svc_run rc-update add "$service_name" default || return 1
       svc_run rc-service "$service_name" restart || return 1
-      sleep 3
-      rc-service "$service_name" status >/dev/null || return 1
       ;;
     procd)
       svc_run "$procd_path" enable || return 1
       svc_run "$procd_path" restart || return 1
-      sleep 3
-      ! ubus call service list "{\"name\":\"$service_name\"}" 2>/dev/null | grep -q '"running": false' || return 1
       ;;
     launchd)
       # bootout returns before the old process is gone, and bootstrap fails
@@ -917,12 +947,10 @@ svc_start() {
         waited=$((waited + 1))
       done
       launchctl bootstrap system "$plist_path" 2>/dev/null || svc_run launchctl load -w "$plist_path" || return 1
-      sleep 3
-      svc_state="$(launchctl print "system/$plist_label" 2>/dev/null)" || return 1
-      svc_state="$(printf '%s\n' "$svc_state" | sed -n 's/^[[:space:]]*state = //p' | sed -n '1p')"
-      [ -z "$svc_state" ] || [ "$svc_state" = "running" ] || return 1
       ;;
+    none) return 0 ;;
   esac
+  svc_watch
 }
 
 # ---- status / restart --------------------------------------------------------
@@ -941,12 +969,15 @@ if [ "$action" = "uninstall" ]; then
   log "stopping service ..."
   svc_stop
   case "$(svc_kind)" in
-    systemd) systemctl disable "$service_name" 2>/dev/null || true; rm -f "$unit_path" "/etc/systemd/system/${service_name}.service.d/10-lattice-keepalive.conf"; systemctl daemon-reload 2>/dev/null || true ;;
+    systemd) systemctl disable "$service_name" 2>/dev/null || true; rm -f "$unit_path" "$unit_path.d/10-lattice-keepalive.conf"; systemctl daemon-reload 2>/dev/null || true ;;
     openrc)  rc-update del "$service_name" 2>/dev/null || true; rm -f "$openrc_path" ;;
     procd)   [ ! -x "$procd_path" ] || "$procd_path" disable 2>/dev/null || true; rm -f "$procd_path" ;;
     launchd) rm -f "$plist_path" ;;
   esac
   rm -f "$bin_path" "$env_path"
+  for place in "$bin_path" "$env_path" "$unit_path" "$openrc_path" "$plist_path" "$unit_path.d/10-lattice-keepalive.conf"; do
+    rm -f "$place.lattice-old" "$place.lattice-swap"
+  done
   ok "lattice-agent uninstalled. Kept $LATTICE_HOME (incl. backups/state); remove it manually if desired."
   exit 0
 fi
@@ -1575,7 +1606,14 @@ put_back() {
   case " $fresh " in *" $1 "*) rm -f "$2"; return ;; esac
   rename_over "$2.lattice-swap" "$2"
 }
-drop_old() { rm -f "$2.lattice-swap"; }
+# keep_old renames the second names once the new version runs. They stay until
+# the next install that ends well.
+kept_old=""
+keep_old() {
+  if [ -e "$2.lattice-swap" ] || [ -L "$2.lattice-swap" ]; then
+    rename_over "$2.lattice-swap" "$2.lattice-old" && kept_old="$kept_old $2.lattice-old"
+  fi
+}
 
 # From here to the end the run goes on without its terminal or a reader of its
 # output. The commands it starts ignore the same signals.
@@ -1602,9 +1640,10 @@ if [ -n "$start_failed" ]; then
   if svc_start; then die "$start_failed; the previous install is back and running"; fi
   die "$start_failed; the previous install is back but did not start either"
 fi
-each_file drop_old || true
+each_file keep_old || log "warning: some old files are still named *.lattice-swap"
 ok "installed binary -> $bin_path"
 ok "wrote env -> $env_path"
+[ -z "$kept_old" ] || log "the old files are kept until the next install that ends well:$kept_old"
 if [ "$kind" = none ]; then
   die "no supported service manager found (need systemd, openrc, procd, or launchd). Binary is at $bin_path; run it manually with the env in $env_path."
 fi

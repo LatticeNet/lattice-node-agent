@@ -1472,6 +1472,7 @@ if grep -Fq "not kept" "$KEEP_TMP/unit/install.log"; then keep_fail unit "an ins
 # start that fails puts the old ones back and starts them.
 # old_install NAME: a running install whose files are saved in NAME.was.
 old_install() {
+  rm -rf "$KEEP_TMP/$1" "$KEEP_TMP/$1.was"
   keep_env "$1" "LATTICE_NOTE='old'" "LATTICE_LEVEL='${OLD_LEVEL:-open}'"
   printf 'old agent\n' >"$KEEP_TMP/$1/lattice-agent"
   if [ "$keep_path" = "$KEEP_MAC_BIN" ]; then
@@ -1481,6 +1482,11 @@ old_install() {
     cp "$KEEP_TMP/$1/agent.service" "$KEEP_TMP/$1.was/"
   fi
   cp "$KEEP_TMP/$1/lattice-agent" "$KEEP_TMP/$1.was/"
+  for was in "$KEEP_TMP/$1" "$KEEP_TMP/$1.was"; do
+    chmod 0750 "$was/lattice-agent"
+    chmod 0400 "$was/lattice-agent.env"
+    chmod 0640 "$was"/agent.*
+  done
 }
 expect_old_files() {
   for was in "$KEEP_TMP/$1.was"/*; do
@@ -1504,6 +1510,21 @@ expect_boots() {
 # expect_known_good NAME WHEN: the binary that ran before is still there.
 expect_known_good() {
   grep -Fqx "old agent" "$KEEP_TMP/$1/lattice-agent" "$KEEP_TMP/$1"/lattice-agent.lattice-* 2>/dev/null || keep_fail "$1" "$2: the binary that ran before is gone"
+}
+mode_of() { ls -ld "$1" | awk '{ print substr($1, 1, 10) }'; }
+expect_mode() {
+  [ "$(mode_of "$KEEP_TMP/$1/$2")" = "$3" ] || keep_fail "$1" "$2 has mode $(mode_of "$KEEP_TMP/$1/$2"), want $3"
+}
+# expect_kept_files NAME: the old files are beside the new ones with their
+# content and modes, and the output says where.
+expect_kept_files() {
+  for was in "$KEEP_TMP/$1.was"/*; do
+    [ -f "$was" ] || continue
+    kept="${was##*/}.lattice-old"
+    cmp -s "$was" "$KEEP_TMP/$1/$kept" || keep_fail "$1" "$kept is not the old file"
+    expect_mode "$1" "$kept" "$(mode_of "$was")"
+    grep -F "old files are kept" "$KEEP_TMP/$1/install.log" | grep -Fq "$KEEP_TMP/$1/$kept" || keep_fail "$1" "it does not say where $kept is"
+  done
 }
 expect_no_leftovers() {
   if ls -A "$KEEP_TMP/$1" | grep -q lattice-new; then keep_fail "$1" "a new file was left behind"; fi
@@ -1568,11 +1589,28 @@ for manager in mac systemd; do
   cmp -s "$KEEP_TMP/swap-$manager/lattice-agent" "$FIX/good" || keep_fail "swap-$manager" "the new binary is not in place"
   grep -q "^$stop" "$KEEP_TMP/swap-$manager/svc.calls" || keep_fail "swap-$manager" "the service was not stopped"
   expect_no_leftovers "swap-$manager"
-  for how in start crash; do
+  expect_kept_files "swap-$manager"
+  # The new files have their own modes, whatever the umask and the old ones were.
+  service_mode=-rw-r--r--
+  [ "$manager" != mac ] || service_mode=-rw-------
+  expect_mode "swap-$manager" lattice-agent -rwxr-xr-x
+  expect_mode "swap-$manager" lattice-agent.env -rw-------
+  expect_mode "swap-$manager" "$unit" "$service_mode"
+  # A run that fails leaves the kept files, and the next good one replaces them.
+  mkdir "$KEEP_TMP/swap-$manager.was/kept"
+  cp -p "$KEEP_TMP/swap-$manager"/*.lattice-old "$KEEP_TMP/swap-$manager.was/kept/"
+  if run_keep "swap-$manager" "$keep_path" SVC_HOW=start SVC_FAILS=always; then keep_fail "swap-$manager" "a failed start is reported as an install"; fi
+  for was in "$KEEP_TMP/swap-$manager.was/kept"/*; do
+    cmp -s "$was" "$KEEP_TMP/swap-$manager/${was##*/}" || keep_fail "swap-$manager" "a failed run changed ${was##*/}"
+  done
+  run_keep "swap-$manager" "$keep_path" || keep_fail "swap-$manager" "second install failed"
+  cmp -s "$KEEP_TMP/swap-$manager/lattice-agent.lattice-old" "$FIX/good" || keep_fail "swap-$manager" "a good install did not keep the version before it"
+  for how in start crash late; do
     name="$how-$manager"
     old_install "$name"
     if run_keep "$name" "$keep_path" SVC_HOW="$how" SVC_FAILS="$KEEP_TMP/$name/lattice-agent"; then keep_fail "$name" "a failed start is reported as an install"; fi
     expect_old_files "$name"
+    for was in lattice-agent lattice-agent.env "$unit"; do expect_mode "$name" "$was" "$(mode_of "$KEEP_TMP/$name.was/$was")"; done
     grep -Fq "the previous install is back and running" "$KEEP_TMP/$name/install.log" || keep_fail "$name" "it does not say what runs now"
     # The last start comes after the last stop.
     case "$(grep -E "^$stop|enable|bootstrap" "$KEEP_TMP/$name/svc.calls" | tail -1)" in *enable*|*bootstrap*) ;; *) keep_fail "$name" "the old service was not started" ;; esac
@@ -1679,5 +1717,16 @@ for manager in mac systemd; do
     [ ! -s "$KEEP_TMP/$name/svc.calls" ] || keep_fail "$name" "the service was touched"
   done
 done
+
+# An uninstall leaves no copy: one holds the token, and another would come back
+# as the binary of the next install.
+for name in swap-mac swap-systemd; do
+  keep_path="$KEEP_MAC_BIN"
+  unset KEEP_INSTALLER
+  if [ "$name" = swap-systemd ]; then keep_path="$KEEP_BIN"; KEEP_INSTALLER="$SYSTEMD_SH"; fi
+  run_keep "$name" "$keep_path" LATTICE_AGENT_UNINSTALL=1 || keep_fail "$name" "uninstall failed"
+  if ls -A "$KEEP_TMP/$name" | grep -e '^agent\.' -e '^lattice-agent'; then keep_fail "$name" "the uninstall left a file"; fi
+done
+unset KEEP_INSTALLER
 
 printf 'install integrity contract ok\n'
