@@ -43,6 +43,24 @@ variables, unit descriptions and remote addresses are never read, and of a
 container's labels only `org.latticenet.service.{id,group,owner,repo,critical}`
 leaves the node. `lattice-agent -print-facts` prints exactly what would be sent.
 
+`certs` lists the certificates certbot, acme.sh and caddy keep on the node, one
+entry per lineage: the names, validity and fingerprint read from the public
+file, whether a timer, a crontab line or a running caddy still renews it, and
+which local services serve it. Every ten minutes it reads the files; every six
+hours, or when a lineage or a listener changed, it asks each local TCP listener
+for the certificate it presents, one connection at a time per listener, two
+seconds each, at most 64 listeners and 20 seconds in all, and never an address
+the host does not have. sshd, sockets that systemd holds for a stopped service
+and loopback pools of more than 16 ports are not asked. A server that listens
+only over QUIC, or stays silent, is judged by the certificate files its
+configuration names (nginx, sing-box, xray, hysteria, dnsproxy, in the places
+their packages use). When a listener or a configuration could not be looked at,
+the entry says so instead of reading as unused. Key files are never opened, and
+no configuration line, path or address leaves the node. `LATTICE_CERT_TARGETS`
+(`host:port@sni`, comma-separated) adds endpoints whose certificate no manager
+on the node keeps. The collector needs root to read the managers' directories;
+without it the collector reports an error and no list.
+
 The same snapshot carries sshd facts for SSH Guard under `reality.sshd`: the
 effective `sshd -T` configuration (`password_authentication`,
 `pubkey_authentication`, `permit_root_login` as sshd prints it,

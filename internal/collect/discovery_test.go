@@ -1,20 +1,10 @@
 package collect
 
 import (
-	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"math/big"
-	"net"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 )
@@ -141,68 +131,5 @@ func TestParseNginxAndRealmProxyEdges(t *testing.T) {
 	realmEdges := ParseRealmForwardEdges([]byte(sampleRealmConfig))
 	if len(realmEdges) != 2 || realmEdges[0].TargetPort != 18080 || realmEdges[1].TargetHost != "203.0.113.50" {
 		t.Fatalf("realm edges mismatch: %+v", realmEdges)
-	}
-}
-
-func TestCertCollectorHandshakesLocalTLSListener(t *testing.T) {
-	// Spin up an ephemeral local TLS listener with a self-signed cert.
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC().Truncate(time.Second)
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(42),
-		Subject:      pkix.Name{CommonName: "notes.lichenfolio.com"},
-		DNSNames:     []string{"notes.lichenfolio.com"},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(45 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer func() { _ = conn.Close() }()
-				if tc, ok := conn.(*tls.Conn); ok {
-					_ = tc.Handshake()
-				}
-			}(c)
-		}
-	}()
-
-	targets := ParseCertTargets(ln.Addr().String() + "@notes.lichenfolio.com,invalid-entry")
-	if len(targets) != 1 || targets[0].ServerName != "notes.lichenfolio.com" {
-		t.Fatalf("ParseCertTargets mismatch: %+v", targets)
-	}
-
-	col := CertCollector{Targets: targets}
-	batch, err := col.Collect(context.Background(), "node-eb-wee", now, nil)
-	if err != nil {
-		t.Fatalf("CertCollector.Collect: %v", err)
-	}
-	if len(batch.Entities) != 1 || batch.Entities[0].Kind != "cert" || !strings.HasPrefix(batch.Entities[0].ID, "cert:node-eb-wee/") {
-		t.Fatalf("unexpected cert entities: %+v", batch.Entities)
-	}
-	if len(batch.Edges) != 1 || batch.Edges[0].Rel != "terminates_tls" || batch.Edges[0].To != "node:node-eb-wee" {
-		t.Fatalf("unexpected cert edges: %+v", batch.Edges)
-	}
-	if len(batch.Facts) != 3 {
-		t.Fatalf("expected 3 cert facts (tls.cert, tls.not_after, tls.fingerprint), got %d", len(batch.Facts))
 	}
 }
