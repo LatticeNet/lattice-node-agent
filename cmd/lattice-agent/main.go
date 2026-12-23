@@ -109,6 +109,8 @@ type agentConfig struct {
 	// Level is the node's own level (LATTICE_LEVEL), a model.AgentLevel*
 	// value; empty, in tests that build a bare config, reads as open.
 	Level string
+	// Freeze is the operator's hand-set freeze (freeze.go).
+	Freeze *freezeSwitch
 	// Server is the control plane in use: -server, or the fallback the
 	// rotation moved to (see controlplane.go).
 	Server string
@@ -431,6 +433,7 @@ func main() {
 	}
 	cfg.Level = level
 	applyLevel(&cfg)
+	cfg.Freeze = newFreezeSwitch(os.Getenv("LATTICE_HOME"))
 	cfg.Debug = cfg.LocalDebug
 	cfg.DebugMaxLineBytes = defaultDebugMaxLineBytes
 	cfg.DebugMaxBatchLines = defaultDebugMaxBatchLines
@@ -597,6 +600,7 @@ func main() {
 	sbCaps := newSingBoxCapsProbe()
 	sbCaps.refresh(&cfg)
 	beat.setConfig(cfg)
+	helloFrozen := cfg.frozen() // what the last hello said
 	// KI-12: a control plane that is down at boot no longer kills the agent.
 	// Hello rotates across the primary and the fallbacks with a jittered
 	// backoff until one takes it; the startup phases keep the default signal
@@ -787,6 +791,14 @@ func main() {
 				break
 			}
 			continue
+		}
+		// The heartbeat carries a freeze by itself; hello says it too.
+		if now := cfg.frozen(); now != helloFrozen {
+			if err := health.run(stepHello, func() error { return sendHello(cfg) }); err != nil {
+				log.Printf("hello to %s failed: %v", cfg.Server, err)
+			} else {
+				helloFrozen = now
+			}
 		}
 		_ = health.run(stepIPRefresh, func() error {
 			refreshIPs(&cfg)
@@ -1356,6 +1368,9 @@ func refreshIPs(cfg *agentConfig) {
 		cfg.PublicIP, cfg.PublicIPv6 = cfg.staticPublicIP, cfg.staticPublicIPv6
 		return
 	}
+	if mode == "script" && cfg.frozen() {
+		return // keeps the last addresses; the first refresh after the freeze runs it
+	}
 	if !lastPublicProbe.IsZero() && time.Since(lastPublicProbe) < 2*time.Minute {
 		return
 	}
@@ -1891,8 +1906,9 @@ func runTasks(cfg agentConfig, runner taskRunner, outbox taskResultOutbox, manag
 
 // pollTasks is the poll-side half of a task cycle: it finishes any pending
 // recovery, uploads results still in the outbox, and asks the server for a
-// lease batch, unless the node takes no tasks. It executes nothing. It touches the outbox, so the caller must
-// guarantee no task is running at the same time.
+// lease batch, unless the node takes no tasks or is frozen. It executes
+// nothing. It touches the outbox, so the caller must guarantee no task is
+// running at the same time.
 func pollTasks(cfg agentConfig, outbox taskResultOutbox, manager *linechain.Manager) ([]leasedAgentTask, error) {
 	if manager != nil {
 		if err := requireLinechainRecovered(context.Background(), manager, outbox, cfg.NodeID); err != nil {
@@ -1905,7 +1921,7 @@ func pollTasks(cfg agentConfig, outbox taskResultOutbox, manager *linechain.Mana
 	if err := flushTaskResults(cfg, outbox); err != nil {
 		return nil, err
 	}
-	if cfg.withholds(model.AgentWithheldTasks) {
+	if cfg.withholds(model.AgentWithheldTasks) || cfg.frozen() {
 		return nil, nil
 	}
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/agent/tasks?node_id=%s", cfg.Server, cfg.NodeID), nil)
@@ -1932,9 +1948,9 @@ func pollTasks(cfg agentConfig, outbox taskResultOutbox, manager *linechain.Mana
 
 // executeTasks runs one leased batch in lease order, one task at a time, and
 // stops at the first error exactly as the old inline loop did. Once stop is
-// closed (agent shutdown) it does not start another task; leases it never
-// started expire on the server and are redelivered, the same as if the process
-// had died between them. A nil stop never fires.
+// closed (agent shutdown) or the node is frozen it does not start another task;
+// leases it never started expire on the server and are redelivered, the same as
+// if the process had died between them. A nil stop never fires.
 func executeTasks(ctx context.Context, cfg agentConfig, runner taskRunner, outbox taskResultOutbox, manager *linechain.Manager, tasks []leasedAgentTask, stop <-chan struct{}) error {
 	for i, leased := range tasks {
 		select {
@@ -1942,6 +1958,10 @@ func executeTasks(ctx context.Context, cfg agentConfig, runner taskRunner, outbo
 			log.Printf("task poll: leaving %d leased task(s) to expire: agent shutting down", len(tasks)-i)
 			return nil
 		default:
+		}
+		if cfg.frozen() {
+			log.Printf("task poll: leaving %d leased task(s) to expire: %v", len(tasks)-i, errNodeFrozen)
+			return nil
 		}
 		if err := executeTask(ctx, cfg, runner, outbox, manager, leased); err != nil {
 			return err

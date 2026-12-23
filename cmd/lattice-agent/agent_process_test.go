@@ -24,14 +24,16 @@ import (
 
 const agentProcessEnv = "LATTICE_TEST_AGENT_PROCESS"
 
-// offeringServer answers every agent endpoint and records each request.
+// offeringServer answers every agent endpoint and records each request. mu
+// guards every field below it.
 type offeringServer struct {
 	*httptest.Server
+
+	mu     sync.Mutex
 	config model.AgentConfig
 	task   string // script of the task it hands out, once
 	shell  bool   // whether it offers a terminal session
 
-	mu       sync.Mutex
 	paths    []string
 	bodies   map[string][]string
 	taskSent bool
@@ -83,6 +85,12 @@ func (s *offeringServer) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *offeringServer) offerTerminal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shell = true
 }
 
 func (s *offeringServer) called() []string {
@@ -184,6 +192,8 @@ func (s *offeringServer) everyOrder(t *testing.T) (taskMark, scriptMark string) 
 	t.Helper()
 	dir := t.TempDir()
 	taskMark, scriptMark = filepath.Join(dir, "task"), filepath.Join(dir, "script")
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.task = "touch '" + taskMark + "'"
 	s.shell = true
 	s.config = model.AgentConfig{

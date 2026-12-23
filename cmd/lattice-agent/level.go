@@ -109,4 +109,7 @@ func addLevelReport(payload map[string]any, cfg agentConfig) {
 	if withheld := model.AgentWithheldAt(level); len(withheld) > 0 {
 		payload["withheld"] = withheld
 	}
+	if cfg.frozen() {
+		payload["frozen"] = true
+	}
 }

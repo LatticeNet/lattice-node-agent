@@ -1,0 +1,202 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
+)
+
+func freeze(t *testing.T, home string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, freezeFileName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func lift(t *testing.T, home string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(home, freezeFileName)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFreezeSwitchFollowsTheFile(t *testing.T) {
+	home := t.TempDir()
+	sw := newFreezeSwitch(home)
+	if sw.frozen() {
+		t.Fatal("frozen without the file")
+	}
+	freeze(t, home)
+	if !sw.frozen() {
+		t.Fatal("not frozen with the file")
+	}
+	lift(t, home)
+	if sw.frozen() {
+		t.Fatal("still frozen after the file went")
+	}
+	if got := newFreezeSwitch(" ").path; got != "/opt/lattice/freeze" {
+		t.Errorf("default path = %s", got)
+	}
+	if newFreezeSwitch(filepath.Join(home, "absent")).frozen() {
+		t.Error("a missing home reads as frozen")
+	}
+}
+
+func TestFreezeSwitchThatCannotLookIsFrozen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can look into every directory")
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(home, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if !newFreezeSwitch(home).frozen() {
+		t.Error("an unreadable home reads as not frozen")
+	}
+}
+
+// The file is looked for before every task, so a freeze that lands while a
+// batch runs stops the rest of the batch.
+func TestFreezeStopsTheRestOfABatch(t *testing.T) {
+	home := t.TempDir()
+	cfg := agentConfig{Server: "http://127.0.0.1:1", NodeID: "node-a", Freeze: newFreezeSwitch(home)}
+	server := newPlaneStub(t)
+	cfg.Server = server.URL
+	var ran []string
+	runner := taskRunnerFunc(func(task model.Task) model.TaskResult {
+		ran = append(ran, task.ID)
+		freeze(t, home)
+		return model.TaskResult{TaskID: task.ID, LeaseID: task.LeaseID}
+	})
+	batch := []leasedAgentTask{{Task: model.Task{ID: "one", LeaseID: "l1"}}, {Task: model.Task{ID: "two", LeaseID: "l2"}}}
+	if err := executeTasks(context.Background(), cfg, runner, nil, nil, batch, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ran, []string{"one"}) {
+		t.Fatalf("ran %v, want only the task started before the freeze", ran)
+	}
+	if server.count("/api/agent/task-result") != 1 {
+		t.Error("the finished task's result was not reported")
+	}
+}
+
+type taskRunnerFunc func(model.Task) model.TaskResult
+
+func (f taskRunnerFunc) Run(task model.Task) model.TaskResult { return f(task) }
+
+// A node frozen before it starts takes no order and reports; lifting the
+// freeze lets the same process take them.
+func TestAgentProcessFrozenTakesNoOrdersUntilLifted(t *testing.T) {
+	server := newOfferingServer(t)
+	taskMark, scriptMark := server.everyOrder(t)
+	home := t.TempDir()
+	freeze(t, home)
+	startAgentProcess(t, server, "LATTICE_HOME="+home)
+	waitFor(t, "beats", func() bool { return len(server.received("/api/agent/metrics")) >= 8 })
+	waitFor(t, "the terminal's refusal", func() bool {
+		return strings.Contains(strings.Join(server.received("/api/agent/terminal/sessions/*"), ""), errNodeFrozen.Error())
+	})
+	if fileExists(taskMark) || fileExists(scriptMark) || slices.Contains(server.called(), "/api/agent/tasks") {
+		t.Fatalf("a frozen node took an order; endpoints %v", server.called())
+	}
+	if strings.Contains(strings.Join(server.received("/api/agent/terminal/sessions/*"), ""), `"status":"open"`) {
+		t.Error("a frozen node opened a terminal")
+	}
+	for _, path := range []string{"/api/agent/hello", "/api/agent/metrics"} {
+		if body := decodeBody(t, server.received(path)[0]); body["frozen"] != true {
+			t.Errorf("%s does not say frozen", path)
+		}
+	}
+	lift(t, home)
+	waitFor(t, "the task and the script", func() bool { return fileExists(taskMark) && fileExists(scriptMark) })
+	waitFor(t, "a hello without frozen", func() bool {
+		hellos := server.received("/api/agent/hello")
+		return decodeBody(t, hellos[len(hellos)-1])["frozen"] == nil
+	})
+}
+
+func TestAgentProcessFreezeClosesOpenTerminals(t *testing.T) {
+	for _, transport := range []string{terminalTransportPoll, terminalTransportStream} {
+		t.Run(transport, func(t *testing.T) {
+			server := newOfferingServer(t)
+			server.offerTerminal()
+			home := t.TempDir()
+			startAgentProcess(t, server, "LATTICE_HOME="+home, "LATTICE_TERMINAL_TRANSPORT="+transport)
+			posted := func(needle string) bool {
+				return strings.Contains(strings.Join(server.received("/api/agent/terminal/sessions/*"), ""), needle)
+			}
+			open := func() bool { return posted(`"status":"open"`) }
+			if transport == terminalTransportStream {
+				open = func() bool { return slices.Contains(server.called(), "/api/agent/terminal/stream") }
+			}
+			waitFor(t, "an open terminal", open)
+			freeze(t, home)
+			waitFor(t, "the close", func() bool {
+				return posted(`"status":"` + model.TerminalClosed + `"`)
+			})
+			if !posted(errNodeFrozen.Error()) {
+				t.Errorf("the close does not say why: %v", server.received("/api/agent/terminal/sessions/*"))
+			}
+			beats := len(server.received("/api/agent/metrics"))
+			waitFor(t, "beats while frozen", func() bool { return len(server.received("/api/agent/metrics")) >= beats+3 })
+		})
+	}
+}
+
+// The freeze kills the shell's whole process group, not only the shell, and
+// does not wait for a control plane that holds the session's request open.
+// set +m keeps the loop in that group, and the trap keeps the hang-up from
+// ending it.
+func TestFreezeKillsTheTerminalProcessGroup(t *testing.T) {
+	home := t.TempDir()
+	mark := filepath.Join(t.TempDir(), "alive")
+	held := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/inputs") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		if r.URL.Query().Get("cursor") != "0" {
+			<-held
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"inputs": []model.TerminalInput{{
+			Seq: 1, Kind: "data", Data: "set +m; (trap '' HUP; while :; do date >> '" + mark + "'; sleep 0.1; done)\n",
+		}}})
+	}))
+	defer server.Close()
+	defer release()
+	cfg := agentConfig{Server: server.URL, NodeID: "node-a", Token: "token-a", TerminalTransport: terminalTransportPoll, Freeze: newFreezeSwitch(home)}
+	m := newTerminalManager(cfg, nil)
+	m.startSession(t.Context(), model.TerminalSession{ID: "term-1", NodeID: "node-a", Shell: "/bin/sh", Cols: 80, Rows: 24})
+	waitFor(t, "the loop in the terminal", func() bool { return fileExists(mark) })
+	freeze(t, home)
+	size := func() int64 {
+		info, err := os.Stat(mark)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	waitFor(t, "the loop's end", func() bool {
+		before := size()
+		time.Sleep(400 * time.Millisecond)
+		return size() == before
+	})
+	release()
+	waitFor(t, "the session's end", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.active) == 0
+	})
+}

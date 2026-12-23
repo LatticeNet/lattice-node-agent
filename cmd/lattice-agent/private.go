@@ -44,13 +44,16 @@ func runPrivate(ctx context.Context, cfg agentConfig, interval time.Duration) {
 	}
 	greeted := false
 	failures := 0
+	helloFrozen := false
 	for {
 		// The hello finds the control plane that answers, the primary first,
 		// so an agent on a fallback returns to the primary by itself.
-		if failures > 0 || !greeted || cfg.Server != cfg.planes.primary {
+		frozen := cfg.frozen()
+		if failures > 0 || !greeted || frozen != helloFrozen || cfg.Server != cfg.planes.primary {
 			if !helloWithFailover(&cfg, cfg.planes, health, hello, wait) {
 				return
 			}
+			helloFrozen = frozen
 			if !greeted {
 				greeted = true
 				if err := writeHealthMarker(version); err != nil {

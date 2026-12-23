@@ -404,6 +404,14 @@ missing checksum manifest aborts the install before the binary is written.
 
   Hello and heartbeat carry `level` and, for the last two, `withheld`: the
   sorted names of what the level leaves out.
+- The file `freeze` in `LATTICE_HOME` (default `/opt/lattice/freeze`) freezes
+  the node by hand: `touch` it to freeze and remove it to lift, both without a
+  restart. While it exists the agent starts no task, IP discovery script or
+  terminal, and closes open terminals within about a second. It goes on
+  reporting, and hello and heartbeat carry `frozen`. A task that is already
+  running finishes, a process somebody detached from a terminal goes on, and
+  revert timers and services on the node are not touched. Only the file's presence counts; if the agent cannot look for it,
+  the node counts as frozen and the agent says so in its log.
 - `LATTICE_NO_EXEC=1` is the hard kill switch and overrides execution/terminal
   enablement.
 - `LATTICE_NO_BEACON=1` (`-no-beacon`) is the node veto on the measurement

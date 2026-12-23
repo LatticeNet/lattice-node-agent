@@ -249,7 +249,9 @@ func (r *terminalRunner) runStream(ctx context.Context) {
 
 	// Teardown: kill the process group and close the PTY (unblocks the reader),
 	// then join it. Runs on every exit path.
+	release := killGroupWhenDone(ctx, cmd)
 	defer func() {
+		release()
 		terminalKillProcessGroup(cmd)
 		_ = ptmx.Close()
 		<-ptyDone
@@ -487,6 +489,9 @@ func (r *terminalRunner) finishStream(ctx context.Context, reason *string) {
 	msg := ""
 	if reason != nil {
 		msg = *reason
+	}
+	if msg == "" {
+		msg = frozenReason(ctx)
 	}
 	if msg == "" && ctx.Err() != nil {
 		msg = "agent shutting down"
