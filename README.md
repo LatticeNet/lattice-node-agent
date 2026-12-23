@@ -390,6 +390,20 @@ missing checksum manifest aborts the install before the binary is written.
   installer creates a private `task-outbox` leaf beneath that base and
   preserves it across reconfiguration; otherwise journals share
   `LATTICE_LOG_STATE_DIR`.
+- `LATTICE_LEVEL=open|observe|private` is the node's own level, `open` when
+  unset. The agent refuses to start on any other value. A level only takes
+  away: it wins over every other setting here and over everything the server
+  sends, and changing it needs an agent restart.
+  - `observe` reports as an open node does and takes no orders: no tasks,
+    terminal, log tailing, update prefetch, beacon responder, trace collection,
+    server-set debug mode, IP discovery script (a local one included),
+    server-chosen IP resolvers or pushed fallbacks. Checks still run.
+  - `private` sends a hello and a heartbeat every five minutes with the agent
+    version and the OS family, and calls no other endpoint. Locally it still
+    re-resolves WireGuard peers. The agent is updated by hand.
+
+  Hello and heartbeat carry `level` and, for the last two, `withheld`: the
+  sorted names of what the level leaves out.
 - `LATTICE_NO_EXEC=1` is the hard kill switch and overrides execution/terminal
   enablement.
 - `LATTICE_NO_BEACON=1` (`-no-beacon`) is the node veto on the measurement

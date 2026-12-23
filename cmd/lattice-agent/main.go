@@ -106,6 +106,9 @@ func capabilitiesFor(linechainReady bool) []string {
 }
 
 type agentConfig struct {
+	// Level is the node's own level (LATTICE_LEVEL), a model.AgentLevel*
+	// value; empty, in tests that build a bare config, reads as open.
+	Level string
 	// Server is the control plane in use: -server, or the fallback the
 	// rotation moved to (see controlplane.go).
 	Server string
@@ -420,6 +423,14 @@ func main() {
 		return
 	}
 	cfg.AcceptPushedFallbacks = os.Getenv(acceptPushedFallbacksEnv) == "1"
+	level, err := parseLevel(os.Getenv(levelEnv))
+	// The two one-shot modes below serve scripts already running on the node
+	// and take no orders, so they do not depend on the level.
+	if err != nil && !cfg.UpdateNFTDomainSet && !cfg.SelfcheckControlPlane {
+		log.Fatalf("refusing to start: %v", err)
+	}
+	cfg.Level = level
+	applyLevel(&cfg)
 	cfg.Debug = cfg.LocalDebug
 	cfg.DebugMaxLineBytes = defaultDebugMaxLineBytes
 	cfg.DebugMaxBatchLines = defaultDebugMaxBatchLines
@@ -495,6 +506,15 @@ func main() {
 	cfg.planes = openControlPlanes(cfg, stateDir)
 	if fallbacks := cfg.planes.servers()[1:]; len(fallbacks) > 0 {
 		log.Printf("control plane: primary %s, fallbacks %s", cfg.Server, strings.Join(fallbacks, ", "))
+	}
+	if cfg.Level == model.AgentLevelPrivate {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer stop()
+		runPrivate(ctx, cfg, model.AgentPrivateHeartbeat)
+		return
+	}
+	if cfg.Level != model.AgentLevelOpen {
+		log.Printf("lattice-agent level=%s: not taken or reported on this node: %s", cfg.Level, strings.Join(model.AgentWithheldAt(cfg.Level), ", "))
 	}
 	if stateDir != "" {
 		if key, created, err := sealkey.LoadOrCreate(stateDir); err != nil {
@@ -610,18 +630,13 @@ func main() {
 	beat.setConfig(cfg)
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
-	log.Printf("lattice-agent connected node=%s server=%s report_guard_reality=%v allow_exec=%v allow_root_exec=%v task_cgroup=%v task_work_root=%v allow_terminal=%v terminal_transport=%s debug=%v", cfg.NodeID, cfg.Server, cfg.ReportGuardReality, cfg.AllowExec, cfg.AllowRoot, cfg.taskCgroupConfig().Root != "", strings.TrimSpace(cfg.TaskWorkRoot) != "", cfg.AllowTerminal, cfg.TerminalTransport, cfg.Debug)
+	log.Printf("lattice-agent connected node=%s server=%s report_guard_reality=%v allow_exec=%v allow_root_exec=%v task_cgroup=%v task_work_root=%v allow_terminal=%v terminal_transport=%s debug=%v level=%s", cfg.NodeID, cfg.Server, cfg.ReportGuardReality, cfg.AllowExec, cfg.AllowRoot, cfg.taskCgroupConfig().Root != "", strings.TrimSpace(cfg.TaskWorkRoot) != "", cfg.AllowTerminal, cfg.TerminalTransport, cfg.Debug, cfg.Level)
 	if cfg.SSHAlerts {
 		// The heartbeat holds the latest config, so a login is reported to
 		// the control plane in use under the active node ID.
 		go watchSSHLogins(runCtx, beat.config)
 	}
-	if cfg.WGReresolveInterval > 0 && wgrefresh.Available(wgrefresh.DefaultInterface) {
-		if refresher, err := wgrefresh.New(wgrefresh.DefaultInterface); err == nil {
-			log.Printf("wireguard: re-resolving %s peers with DNS endpoints every %s", wgrefresh.DefaultInterface, cfg.WGReresolveInterval)
-			go refresher.Loop(runCtx, cfg.WGReresolveInterval)
-		}
-	}
+	startWGRefresh(runCtx, cfg)
 	// Created before the terminal loop because that loop owns the shared
 	// control socket, which is how a pushed trace policy reaches the collector.
 	traceCollector := newTraceCollector(cfg)
@@ -810,19 +825,23 @@ func main() {
 			monitors.reconcile(assigned)
 			return nil
 		})
-		_ = health.run(stepLogSources, func() error {
-			sources, err := fetchLogSources(cfg)
-			if err != nil {
-				log.Printf("log source poll error: %v", err)
-				return err
-			}
-			logTailers.reconcile(sources)
-			return logTailers.refusals()
-		})
-		_ = health.run(stepTrace, func() error {
-			traceCollector.reconcile(context.Background(), cfg)
-			return nil
-		})
+		if !cfg.withholds(model.AgentWithheldLogSources) {
+			_ = health.run(stepLogSources, func() error {
+				sources, err := fetchLogSources(cfg)
+				if err != nil {
+					log.Printf("log source poll error: %v", err)
+					return err
+				}
+				logTailers.reconcile(sources)
+				return logTailers.refusals()
+			})
+		}
+		if !cfg.withholds(model.AgentWithheldTrace) {
+			_ = health.run(stepTrace, func() error {
+				traceCollector.reconcile(context.Background(), cfg)
+				return nil
+			})
+		}
 		debugf(cfg, "poll cycle complete")
 		_ = health.run(stepDebug, func() error {
 			err := flushDebugEvents(cfg)
@@ -858,6 +877,18 @@ func main() {
 	stopMonitorFlush()
 	monitors.drain(monitorResultShutdownGrace)
 	cfg.Beacon.Close()
+}
+
+// startWGRefresh keeps the node's WireGuard peers with DNS endpoints current.
+// It is local to the node and reports nothing, so every level runs it.
+func startWGRefresh(ctx context.Context, cfg agentConfig) {
+	if cfg.WGReresolveInterval <= 0 || !wgrefresh.Available(wgrefresh.DefaultInterface) {
+		return
+	}
+	if refresher, err := wgrefresh.New(wgrefresh.DefaultInterface); err == nil {
+		log.Printf("wireguard: re-resolving %s peers with DNS endpoints every %s", wgrefresh.DefaultInterface, cfg.WGReresolveInterval)
+		go refresher.Loop(ctx, cfg.WGReresolveInterval)
+	}
 }
 
 var guardManagedSHARe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -1053,6 +1084,7 @@ func newPrefetcher(cfg agentConfig, onChange func()) *prefetch.Prefetcher {
 }
 
 func applyAgentConfig(cfg *agentConfig, remote model.AgentConfig) {
+	remote = cfg.allowedAgentConfig(remote)
 	oldDebug := cfg.Debug
 	oldCollect := cfg.DebugCollect
 	oldMaxLine := cfg.DebugMaxLineBytes
@@ -1194,6 +1226,9 @@ func sendHello(cfg agentConfig) error {
 }
 
 func helloPayload(cfg agentConfig) map[string]any {
+	if cfg.Level == model.AgentLevelPrivate {
+		return privatePayload(cfg)
+	}
 	probeMethods, probeRefusals := probeFacts()
 	payload := map[string]any{
 		"version":              version,
@@ -1213,6 +1248,7 @@ func helloPayload(cfg agentConfig) map[string]any {
 		"host_facts":           hostfacts.Collect(),
 	}
 	addSealPublicKey(payload, cfg)
+	addLevelReport(payload, cfg)
 	return payload
 }
 
@@ -1232,6 +1268,9 @@ func reportMetrics(cfg agentConfig) error {
 // metricsPayload builds one heartbeat body; the heartbeat goroutine adds
 // loop_health to it.
 func metricsPayload(cfg agentConfig) map[string]any {
+	if cfg.Level == model.AgentLevelPrivate {
+		return privatePayload(cfg)
+	}
 	m := metrics.Collect()
 	facts := hostfacts.Collect()
 	sandbox := taskexec.SandboxProfileWithOptions(cfg.AllowExec, cfg.AllowRoot, os.Geteuid(), cfg.taskSandboxOptions())
@@ -1281,6 +1320,7 @@ func metricsPayload(cfg agentConfig) map[string]any {
 		}
 	}
 	addSealPublicKey(payload, cfg)
+	addLevelReport(payload, cfg)
 	return payload
 }
 
@@ -1851,7 +1891,7 @@ func runTasks(cfg agentConfig, runner taskRunner, outbox taskResultOutbox, manag
 
 // pollTasks is the poll-side half of a task cycle: it finishes any pending
 // recovery, uploads results still in the outbox, and asks the server for a
-// lease batch. It executes nothing. It touches the outbox, so the caller must
+// lease batch, unless the node takes no tasks. It executes nothing. It touches the outbox, so the caller must
 // guarantee no task is running at the same time.
 func pollTasks(cfg agentConfig, outbox taskResultOutbox, manager *linechain.Manager) ([]leasedAgentTask, error) {
 	if manager != nil {
@@ -1864,6 +1904,9 @@ func pollTasks(cfg agentConfig, outbox taskResultOutbox, manager *linechain.Mana
 	}
 	if err := flushTaskResults(cfg, outbox); err != nil {
 		return nil, err
+	}
+	if cfg.withholds(model.AgentWithheldTasks) {
+		return nil, nil
 	}
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/agent/tasks?node_id=%s", cfg.Server, cfg.NodeID), nil)
 	if err != nil {
