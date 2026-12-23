@@ -167,7 +167,8 @@ func (c *controlPlanes) afterCycle(cycleErr error, now time.Time, probe func(str
 
 // controlPlaneAnswered reports whether err still proves the server is up: no
 // error, or an HTTP answer below 500 (a refusal is the server's answer, not
-// its absence, and another URL would not change it).
+// its absence, and another URL would not change it). A redirect is no answer:
+// cpclient turns it into an error without a status.
 func controlPlaneAnswered(err error) bool {
 	if err == nil {
 		return true

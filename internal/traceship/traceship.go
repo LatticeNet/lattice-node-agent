@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-sdk/model"
 )
 
@@ -47,6 +48,7 @@ type Config struct {
 	NodeID string
 	Token  string
 
+	// HTTPClient is for tests; nil means a cpclient, which follows no redirect.
 	HTTPClient *http.Client
 	// MaxBatchRecords and MaxBatchLines split an oversized queue across several
 	// requests rather than sending one body the server has to refuse whole.
@@ -156,7 +158,7 @@ func New(cfg Config) *Shipper {
 		now:             cfg.Now,
 	}
 	if s.client == nil {
-		s.client = &http.Client{Timeout: defaultHTTPTimeout}
+		s.client = cpclient.New(defaultHTTPTimeout)
 	}
 	if s.maxBatchRecords <= 0 {
 		s.maxBatchRecords = defaultMaxBatchRecords

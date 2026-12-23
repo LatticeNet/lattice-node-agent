@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
@@ -525,6 +526,9 @@ func (r *terminalRunner) dialTerminalStream(ctx context.Context) (*websocket.Con
 			_ = resp.Body.Close()
 			if status == http.StatusNotFound || status == http.StatusUnauthorized {
 				return nil, errTerminalSessionGone
+			}
+			if redirect := cpclient.Redirect(status); redirect != nil {
+				return nil, fmt.Errorf("dial terminal stream: %w", redirect)
 			}
 			return nil, fmt.Errorf("dial terminal stream: %w (server %d)", err, status)
 		}

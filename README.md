@@ -425,6 +425,11 @@ missing checksum manifest aborts the install before the binary is written.
 
   Hello and heartbeat carry `level` and, for the last two, `withheld`: the
   sorted names of what the level leaves out.
+
+  On every level the requests to the control plane go through the proxy that
+  `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` name in the agent's environment.
+  None of them follows a redirect: a 3xx answer is an error, and the agent
+  tries its next server.
 - The file `freeze` in `LATTICE_HOME` (default `/opt/lattice/freeze`) freezes
   the node by hand: `touch` it to freeze and remove it to lift, both without a
   restart. While it exists the agent starts no task, IP discovery script or

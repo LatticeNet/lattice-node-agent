@@ -33,6 +33,10 @@ type offeringServer struct {
 	config model.AgentConfig
 	task   string // script of the task it hands out, once
 	shell  bool   // whether it offers a terminal session
+	// redirect answers the paths in redirected with a 307 to the same path
+	// there.
+	redirect   string
+	redirected []string
 
 	paths    []string
 	bodies   map[string][]string
@@ -59,6 +63,11 @@ func (s *offeringServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.paths = append(s.paths, path)
 	}
 	s.bodies[path] = append(s.bodies[path], string(raw))
+	if slices.Contains(s.redirected, path) {
+		w.Header().Set("Location", s.redirect+r.URL.Path)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		return
+	}
 	var out any = map[string]any{"ok": true}
 	switch path {
 	case "/api/agent/config":
@@ -133,11 +142,17 @@ func (b *lockedBuffer) String() string {
 // permission an operator can give, plus env. It stops it with the test.
 func startAgentProcess(t *testing.T, server *offeringServer, env ...string) agentProcess {
 	t.Helper()
-	home := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startAgentBinary(t, exe, server, env...)
+}
+
+// startAgentBinary is startAgentProcess with a copy of the test binary.
+func startAgentBinary(t *testing.T, exe string, server *offeringServer, env ...string) agentProcess {
+	t.Helper()
+	home := t.TempDir()
 	cmd := exec.Command(exe, "-interval", "200ms")
 	cmd.Env = append([]string{
 		agentProcessEnv + "=1",

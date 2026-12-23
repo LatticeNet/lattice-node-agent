@@ -32,6 +32,7 @@ import (
 
 	"github.com/LatticeNet/lattice-node-agent/internal/beacon"
 	"github.com/LatticeNet/lattice-node-agent/internal/collect"
+	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-node-agent/internal/guardreality"
 	"github.com/LatticeNet/lattice-node-agent/internal/hostfacts"
 	"github.com/LatticeNet/lattice-node-agent/internal/ipdiscover"
@@ -78,8 +79,9 @@ func compatibilityPayload() agentCompatibility {
 
 // httpClient bounds every agent request so a hung or black-holed server cannot
 // wedge the agent's poll loop indefinitely. The total timeout comfortably
-// exceeds task execution because task results are posted separately.
-var httpClient = &http.Client{Timeout: 30 * time.Second}
+// exceeds task execution because task results are posted separately. It follows
+// no redirect.
+var httpClient = cpclient.New(30 * time.Second)
 
 const (
 	defaultDebugMaxLineBytes    = 4096
