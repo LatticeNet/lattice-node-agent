@@ -11,57 +11,62 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
+
+// Whether a certificate is unused cannot be seen; only that everything which
+// could use it was looked at and does not. So the default is "not known": a
+// lineage reads as checked only when every service of the host is accounted
+// for, and each doubt has a reason. A wrong "unused" makes somebody delete a
+// certificate in use.
 
 const (
 	handshakeTimeout = 2 * time.Second
 	passBudget       = 20 * time.Second
 	maxListeners     = 64
-	// maxHandshakes bounds one pass over all listeners together. A node with
-	// three lineages and twenty listeners needs about a hundred.
-	maxHandshakes = 512
+	// maxAsks is how many names one listener is asked for in one pass.
+	maxAsks = 8
 	// handshakeWorkers is how many listeners are asked at the same time. Each
 	// of them still sees one connection at a time.
-	handshakeWorkers   = 4
-	maxNamesPerLineage = 2
+	handshakeWorkers = 4
 	// poolPorts is the number of loopback ports above which a service is a
-	// proxy pool: a thousand local exits, none of which serves a certificate.
+	// proxy pool, which is not asked port by port.
 	poolPorts = 16
 
-	configWindow     = 64 << 10
-	configOverlap    = 8 << 10 // longer than a directive with the longest path
-	maxConfigBytes   = 8 << 20
-	maxConfigFiles   = 256
-	maxConfigCerts   = 64
-	inlineCertMarker = "-----BEGIN CERTIFICATE-----"
+	configWindow   = 64 << 10
+	configOverlap  = 8 << 10 // longer than a directive with the longest path
+	maxConfigBytes = 8 << 20
+	maxConfigFiles = 64
+	maxConfigCerts = 64
 )
 
 // tlsProgram is a server that reads its certificates from files its
 // configuration names. The patterns match the certificate and never the key.
+// A configuration is read to find links only: that it names no certificate of
+// a lineage proves nothing, because the server may have been started with
+// another file.
 type tlsProgram struct {
 	exe     string
 	files   []string       // where its packages put the configuration
 	cert    *regexp.Regexp // captures the path of a certificate file
 	include *regexp.Regexp // captures a pattern of further files
 	dir     string         // what a relative path is relative to; empty when unknown
-	// oneCert programs take a single certificate for all their listeners, so
-	// what one TCP listener presents is what the QUIC listener presents.
-	oneCert bool
 }
 
 var tlsPrograms = []*tlsProgram{
 	{
 		exe: "nginx", files: []string{"/etc/nginx/nginx.conf"}, dir: "/etc/nginx",
-		cert:    regexp.MustCompile(`(?m)(?:^|[;{}])[ \t]*ssl_certificate[ \t]+([^;]+);`),
-		include: regexp.MustCompile(`(?m)(?:^|[;{}])[ \t]*include[ \t]+([^;]+);`),
+		// Neither pattern takes the semicolon, which is where the next
+		// directive on the same line begins.
+		cert:    regexp.MustCompile(`(?m)(?:^|[;{}])[ \t]*ssl_certificate[ \t]+([^;{}]+)`),
+		include: regexp.MustCompile(`(?m)(?:^|[;{}])[ \t]*include[ \t]+([^;{}]+)`),
 	},
 	{
 		exe:   "sing-box",
@@ -75,57 +80,67 @@ var tlsPrograms = []*tlsProgram{
 	},
 	{
 		exe:   "hysteria",
-		files: []string{"/etc/hysteria/config.yaml", "/etc/hysteria/config.yml", "/etc/hysteria/config.json"},
-		cert:  regexp.MustCompile(`(?m)^[ \t]*"?cert"?[ \t]*:[ \t]*"?([^"\s,#]+)`), oneCert: true,
+		files: []string{"/etc/hysteria/*.yaml", "/etc/hysteria/*.yml", "/etc/hysteria/*.json"},
+		cert:  regexp.MustCompile(`(?m)^[ \t]*"?cert"?[ \t]*:[ \t]*"?([^"\s,#]+)`),
 	},
 	{
 		exe:   "dnsproxy",
 		files: []string{"/etc/dnsproxy/*.yaml", "/etc/dnsproxy/*.yml"},
-		cert:  regexp.MustCompile(`(?m)^[ \t]*tls-crt[ \t]*:[ \t]*"?([^"\s#]+)`), oneCert: true,
+		cert:  regexp.MustCompile(`(?m)^[ \t]*tls-crt[ \t]*:[ \t]*"?([^"\s#]+)`),
 	},
 }
 
-// programConfig is what the configuration of one program names.
-type programConfig struct {
-	complete bool        // every file was read and every certificate in it
-	leaves   []*certLeaf // of the certificate files it names
+// Programs and units that are known not to serve a certificate. The lists
+// excuse a service for having no listener to ask, and the first two also for
+// holding UDP sockets. A TCP listener is asked whoever owns it, except sshd's.
+var (
+	// plumbingUnits are units of the operating system, by name, and only
+	// when their unit file came with a package.
+	plumbingUnits = []string{
+		"systemd-*", "dbus*", "user@*", "getty@*", "serial-getty@*", "cron", "crond", "atd", "chrony", "chronyd",
+		"rsyslog", "polkit", "irqbalance", "acpid", "qemu-guest-agent", "unattended-upgrades", "networkd-dispatcher", "NetworkManager",
+	}
+	// tlsSystemdUnits match systemd-* and serve the journal over HTTPS.
+	tlsSystemdUnits = []string{"systemd-journal-gatewayd", "systemd-journal-remote", "systemd-journal-upload"}
+	// sessionPrograms are what a login leaves running outside any unit.
+	sessionPrograms = []string{"sshd", "sshd-session", "bash", "zsh", "sh", "dash", "fish", "tmux", "screen", "sudo", "su", "login"}
+	// quietPrograms have no listener and serve nothing over TLS.
+	quietPrograms = []string{"lattice-agent", "sshd", "dockerd", "containerd", "containerd-shim-runc-v2", "node_exporter", "nezha-agent"}
+)
+
+func plumbingUnit(u unitStatus) bool {
+	name := strings.TrimSuffix(u.name, ".service")
+	if u.origin != "package" || slices.ContainsFunc(tlsSystemdUnits, func(p string) bool { return strings.HasPrefix(name, p) }) {
+		return false
+	}
+	return slices.ContainsFunc(plumbingUnits, func(p string) bool {
+		ok, _ := path.Match(p, name)
+		return ok
+	})
 }
 
-// readConfig reads the configuration of p as far as it can. It is complete
-// only when nothing was left out: then a certificate that is not in leaves is
-// not served by p, however its listeners behave.
-func (c *CertCollector) readConfig(p *tlsProgram) programConfig {
-	complete := true
+// configLeaves reads the certificate files the configuration of p names.
+func configLeaves(f *hostFiles, p *tlsProgram) ([]*certLeaf, error) {
 	var queue []string
 	for _, pattern := range p.files {
-		found, err := filepath.Glob(filepath.Join(c.Root, pattern))
+		found, err := f.glob(pattern)
 		if err != nil {
-			complete = false
+			return nil, fmt.Errorf("list the configuration of %s: %w", p.exe, err)
 		}
-		for _, f := range found {
-			queue = append(queue, strings.TrimPrefix(f, c.Root))
-		}
-	}
-	if len(queue) == 0 {
-		return programConfig{} // started with a file this collector does not know
+		queue = append(queue, found...)
 	}
 	seen := map[string]bool{}
 	certs := map[string]bool{}
 	buf := make([]byte, configWindow)
-	for len(queue) > 0 {
+	for len(queue) > 0 && len(seen) < maxConfigFiles {
 		file := queue[0]
 		queue = queue[1:]
 		if seen[file] {
 			continue
 		}
-		if seen[file] = true; len(seen) > maxConfigFiles {
-			complete = false
-			break
-		}
-		err := c.scanFile(file, buf, func(window []byte, last bool) {
-			if bytes.Contains(window, []byte(inlineCertMarker)) {
-				complete = false // a certificate written into the configuration itself
-			}
+		seen[file] = true
+		var includes []string
+		err := scanWindows(f, file, buf, func(window []byte, last bool) {
 			for _, m := range p.cert.FindAllSubmatchIndex(window, -1) {
 				if m[1] == len(window) && !last {
 					continue // cut by the window; the next one has it whole
@@ -135,67 +150,73 @@ func (c *CertCollector) readConfig(p *tlsProgram) programConfig {
 			if p.include == nil {
 				return
 			}
-			for _, m := range p.include.FindAllSubmatch(window, -1) {
-				pattern := strings.Trim(strings.TrimSpace(string(m[1])), `'"`)
+			for _, m := range p.include.FindAllSubmatchIndex(window, -1) {
+				if m[1] == len(window) && !last {
+					continue
+				}
+				pattern := strings.Trim(strings.TrimSpace(string(window[m[2]:m[3]])), `'"`)
 				if !filepath.IsAbs(pattern) {
 					pattern = filepath.Join(p.dir, pattern)
 				}
-				found, err := filepath.Glob(filepath.Join(c.Root, pattern))
-				if err != nil {
-					complete = false
-				}
-				for _, f := range found {
-					queue = append(queue, strings.TrimPrefix(f, c.Root))
-				}
+				includes = append(includes, pattern)
 			}
 		})
-		if err != nil {
-			complete = false
+		switch {
+		case errors.Is(err, errScanBudget):
+			queue, includes = nil, nil // what was found so far still links
+		case err != nil && !absent(err):
+			return nil, fmt.Errorf("read the configuration of %s: %w", p.exe, err)
+		}
+		for _, pattern := range includes {
+			found, err := f.glob(pattern)
+			if err != nil {
+				return nil, fmt.Errorf("list the configuration of %s: %w", p.exe, err)
+			}
+			queue = append(queue, found...)
 		}
 	}
 
-	out := programConfig{}
 	paths := make([]string, 0, len(certs))
-	for path := range certs {
-		paths = append(paths, path)
+	for name := range certs {
+		paths = append(paths, name)
 	}
 	slices.Sort(paths)
-	for i, path := range paths {
-		if !filepath.IsAbs(path) && p.dir != "" {
-			path = filepath.Join(p.dir, path)
+	var out []*certLeaf
+	for _, name := range paths[:min(len(paths), maxConfigCerts)] {
+		if !filepath.IsAbs(name) && p.dir != "" {
+			name = filepath.Join(p.dir, name)
 		}
-		// A variable, an escape or a path relative to a directory nobody told
-		// us: the file it means cannot be found.
-		if i >= maxConfigCerts || !filepath.IsAbs(path) || strings.ContainsAny(path, "$\\") {
-			complete = false
-			continue
+		if !filepath.IsAbs(name) || strings.ContainsAny(name, "$\\") {
+			continue // a variable, an escape, or relative to a directory nobody told us
 		}
-		leaf, err := c.readLeaf(path)
-		if err != nil {
-			complete = false
-			continue
+		leaf, err := f.leaf(name)
+		switch {
+		case err == nil:
+			out = append(out, leaf)
+		case errors.Is(err, errScanBudget):
+			return out, nil
+		case !absent(err):
+			return nil, fmt.Errorf("read a certificate %s names: %w", p.exe, err)
 		}
-		out.leaves = append(out.leaves, leaf)
 	}
-	out.complete = complete
-	return out
+	return out, nil
 }
 
-// scanFile shows a file to each through a window that moves over it, so that
-// a configuration of any size costs the same memory. Windows overlap, and a
-// window that does not start the file starts at a line.
-func (c *CertCollector) scanFile(path string, buf []byte, each func(window []byte, last bool)) error {
-	f, err := c.open(path)
+// scanWindows shows a file to each through a window that moves over it, so
+// that a configuration of any size costs the same memory. Windows overlap,
+// and a window that does not start the file starts at a line.
+func scanWindows(f *hostFiles, name string, buf []byte, each func(window []byte, last bool)) error {
+	file, err := f.open(name, maxConfigBytes)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	kept, total := 0, 0
+	defer func() { _ = file.Close() }()
+	kept := 0
 	for {
-		n, err := io.ReadFull(f, buf[kept:])
+		n, err := io.ReadFull(file, buf[kept:])
 		last := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 		if err != nil && !last {
-			return fmt.Errorf("read %s: %w", path, err)
+			return fmt.Errorf("read %s: %w", name, err)
 		}
 		window := buf[:kept+n]
 		start := 0
@@ -203,31 +224,46 @@ func (c *CertCollector) scanFile(path string, buf []byte, each func(window []byt
 			start = bytes.IndexByte(window[:kept], '\n') + 1
 		}
 		each(window[start:], last)
-		if total += n; last {
+		if last {
 			return nil
-		}
-		if total > maxConfigBytes {
-			return fmt.Errorf("read %s: larger than %d bytes", path, maxConfigBytes)
 		}
 		kept = copy(buf, window[len(window)-configOverlap:])
 	}
 }
 
 // localService is a service of this host as the certificate collector sees
-// it: where a local client reaches it, and what is known about its program.
+// it, under the id the units and containers collectors give it.
 type localService struct {
-	id      string
-	program *tlsProgram // set when a system unit runs a program whose configuration can be read
-	known   bool        // runs such a program at all, in a unit or a container
-	tcp     []netip.AddrPort
-	quic    bool // listens on UDP, where a handshake of this collector does not reach
-	far     bool // has a listener that cannot be reached from this host
+	id        string
+	program   *tlsProgram // whose configuration may link it to a lineage
+	listeners []listener
+	// doubt says why the service is not accounted for whatever its listeners
+	// answer. It is empty for a service that only has listeners to ask, or
+	// that is known to serve nothing.
+	doubt string
 }
 
-// localServices lists every service that listens, under the id the units and
-// containers collectors give it.
-func (c *CertCollector) localServices(nodeID string, view *hostView, containers []DockerContainerSummary) []localService {
+// listener is one TCP socket to ask. The key names the socket of one run of
+// one service: an answer is used only for the key it was given to, so what a
+// service said does not outlive it at an address another one takes over.
+type listener struct {
+	at  netip.AddrPort
+	key string
+}
+
+// run is the process that stands for a service: its first one.
+type run struct {
+	pid   int
+	exe   string
+	exact bool // exe is where the kernel's link leads, not a name the process gave itself
+}
+
+// localServices lists every service that has to be accounted for before a
+// certificate may read as unused: what runs, what is enabled and stopped, and
+// every container that has not exited for good.
+func (c *CertCollector) localServices(nodeID string, at time.Time, view *hostView, units []unitStatus, containers []DockerContainerSummary) []localService {
 	local := c.localAddrs()
+	procRoot := cmp.Or(c.Roster.ProcRoot, "/proc")
 	programs := map[owner]*tlsProgram{}
 	for _, p := range view.processes {
 		for _, known := range tlsPrograms {
@@ -236,104 +272,180 @@ func (c *CertCollector) localServices(nodeID string, view *hostView, containers 
 			}
 		}
 	}
+	unitByName := make(map[string]unitStatus, len(units))
+	for _, u := range units {
+		unitByName[u.name] = u
+	}
 
 	var out []localService
-	add := func(id string, program *tlsProgram, unit bool, sockets []socket) {
-		s := localService{id: id, known: program != nil}
-		if unit {
-			s.program = program
+	seenUDP := map[string]time.Time{}
+	// add judges one running service. excused says that it may have no
+	// listener, plumbing that it may also hold UDP sockets.
+	add := func(id string, first run, program *tlsProgram, sockets []socket, udp, excused, plumbing bool, doubt string) {
+		s := localService{id: id, program: program, doubt: doubt}
+		// A proxy opens a UDP socket per upstream and closes it again. Seen
+		// once, it counts for as long as an answer of a listener does.
+		if udp {
+			seenUDP[id] = at
+		} else if last, ok := c.udpSeen[id]; ok && at.Sub(last) >= 0 && at.Sub(last) < handshakeEvery {
+			seenUDP[id], udp = last, true
 		}
-		loopback := 0
+		if udp && !plumbing {
+			s.doubt = cmp.Or(s.doubt, "udp_listener")
+		}
+		start, started := processStart(procRoot, first.pid)
+		loopback, tcp := 0, 0
 		for _, sock := range sockets {
-			if a, err := netip.ParseAddr(sock.addr); err == nil && a.IsLoopback() && sock.proto == "tcp" {
+			if sock.proto != "tcp" {
+				continue
+			}
+			tcp++
+			if a, err := netip.ParseAddr(sock.addr); err == nil && a.IsLoopback() {
 				loopback++
 			}
 		}
-		wildcard := map[int]bool{}
 		for _, sock := range sockets {
-			if sock.proto == "tcp" && (sock.addr == "*" || sock.addr == "0.0.0.0" || sock.addr == "") {
-				wildcard[sock.port] = true
-			}
-		}
-		for _, sock := range sockets {
-			if sock.proto == "udp" {
-				// Port 53 is DNS, which carries no certificate.
-				s.quic = s.quic || sock.port != 53
+			if sock.proto != "tcp" {
 				continue
 			}
-			addr := netip.IPv4Unspecified()
-			if sock.addr != "*" && sock.addr != "" {
-				var err error
-				if addr, err = netip.ParseAddr(sock.addr); err != nil {
-					s.far = true
-					continue
-				}
-			}
-			switch {
-			case addr.IsLoopback():
-				if loopback > poolPorts {
-					continue
-				}
-			case addr == netip.IPv4Unspecified():
-				addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-			case addr == netip.IPv6Unspecified():
-				if wildcard[sock.port] {
-					continue // the same server on both families
-				}
-				addr = netip.IPv6Loopback()
+			var addrs []netip.Addr
+			switch addr, err := netip.ParseAddr(sock.addr); {
+			case sock.addr == "*": // one socket for both families
+				addrs = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1}), netip.IPv6Loopback()}
+			case sock.addr == "" || (err == nil && addr == netip.IPv4Unspecified()):
+				addrs = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
+			case err == nil && addr == netip.IPv6Unspecified():
+				addrs = []netip.Addr{netip.IPv6Loopback()}
+			case err == nil && addr.IsLoopback() && loopback > poolPorts:
+				s.doubt = cmp.Or(s.doubt, "pool")
 			// ss prints a link-local address without its interface, and an
 			// address the host has lost would be dialled across the network.
-			case addr.IsLinkLocalUnicast() || !local[addr]:
-				s.far = true
-				continue
+			case err != nil || addr.IsLinkLocalUnicast() || (!addr.IsLoopback() && !local[addr]):
+				s.doubt = cmp.Or(s.doubt, "not_local")
+			default:
+				addrs = []netip.Addr{addr}
 			}
-			if at := netip.AddrPortFrom(addr, uint16(sock.port)); !slices.Contains(s.tcp, at) { // #nosec G115 -- a port number ss or Docker printed
-				s.tcp = append(s.tcp, at)
+			switch {
+			case len(addrs) == 0:
+			// sshd logs every connection that is not SSH, and SSH Guard
+			// reads that log. Only the real one is taken at its word.
+			case first.exe == "sshd":
+				if !first.exact {
+					s.doubt = cmp.Or(s.doubt, "unknown_service")
+				}
+			// A connection to a socket a systemd manager holds starts the
+			// service that waits behind it.
+			case first.exe == "systemd":
+				s.doubt = cmp.Or(s.doubt, "socket_activated")
+			case !started:
+				s.doubt = cmp.Or(s.doubt, "pending")
+			default:
+				for _, addr := range addrs {
+					l := listener{at: netip.AddrPortFrom(addr, uint16(sock.port))} // #nosec G115 -- a port number ss or Docker printed
+					l.key = fmt.Sprintf("%s %d.%d %s", id, first.pid, start, l.at)
+					if !slices.Contains(s.listeners, l) {
+						s.listeners = append(s.listeners, l)
+					}
+				}
 			}
 		}
-		if len(s.tcp) > 0 || s.quic || s.far {
+		if tcp == 0 && !excused {
+			s.doubt = cmp.Or(s.doubt, "unknown_service")
+		}
+		if len(s.listeners) > 0 || s.doubt != "" {
 			out = append(out, s)
 		}
 	}
-
-	// Not systemd's own sockets: a connection to one starts the service that
-	// waits behind it.
-	for _, kind := range []ownerKind{ownerUnit, ownerUserUnit, ownerProcess} {
-		for _, o := range view.owners(kind) {
-			// sshd logs every connection that is not SSH, and SSH Guard reads
-			// that log.
-			if view.first[o].exe == "sshd" {
-				continue
-			}
-			id := ""
-			switch kind {
-			case ownerUnit:
-				id = serviceID(nodeID, "systemd", o.name)
-			case ownerUserUnit:
-				id = serviceID(nodeID, "systemd-user", o.uid, o.name)
-			case ownerProcess:
-				id = serviceID(nodeID, "process", o.uid, o.name)
-			}
-			add(id, programs[o], kind == ownerUnit, slices.Concat(view.sockets[o], view.highUDP[o]))
-		}
+	runOf := func(o owner) run {
+		p := view.first[o]
+		return run{pid: p.pid, exe: p.exe, exact: p.linked}
 	}
+	quiet := func(r run) bool { return r.exact && slices.Contains(quietPrograms, r.exe) }
+
+	running := map[string]bool{}
+	for _, o := range view.owners(ownerUnit) {
+		running[o.name] = true
+		u, listed := unitByName[o.name]
+		plumbing := listed && plumbingUnit(u)
+		add(serviceID(nodeID, "systemd", o.name), runOf(o), programs[o], view.sockets[o], view.udp[o], plumbing || quiet(runOf(o)), plumbing, "")
+	}
+	if o := (owner{kind: ownerInit}); len(view.sockets[o]) > 0 {
+		add(serviceID(nodeID, "systemd", "init.scope"), run{pid: view.first[o].pid, exe: "systemd"}, nil, view.sockets[o], false, true, true, "")
+	}
+	for _, u := range units {
+		enabled := u.enabled == "enabled" || u.enabled == "enabled-runtime"
+		if running[u.name] || !enabled || u.typ == "oneshot" || plumbingUnit(u) {
+			continue
+		}
+		// Nothing runs, so only the unit's name says which program it is.
+		name, _, _ := strings.Cut(strings.TrimSuffix(u.name, ".service"), "@")
+		s := localService{id: serviceID(nodeID, "systemd", u.name), doubt: "stopped"}
+		if i := slices.IndexFunc(tlsPrograms, func(p *tlsProgram) bool { return p.exe == name }); i >= 0 {
+			s.program = tlsPrograms[i]
+		}
+		out = append(out, s)
+	}
+	for _, o := range view.owners(ownerUserUnit) {
+		add(serviceID(nodeID, "systemd-user", o.uid, o.name), runOf(o), nil, view.sockets[o], view.udp[o], false, false, "")
+	}
+	for _, o := range view.owners(ownerProcess) {
+		if view.lasting[o] == 0 && len(view.sockets[o]) == 0 {
+			continue // a command somebody typed
+		}
+		session := view.first[o].linked && slices.Contains(sessionPrograms, o.name)
+		add(serviceID(nodeID, "process", o.uid, o.name), runOf(o), nil, view.sockets[o], view.udp[o], session || quiet(runOf(o)), session, "")
+	}
+
 	listed := map[string]bool{}
 	for _, g := range groupContainers(nodeID, containers) {
-		sockets := g.published()
-		var program *tlsProgram
+		var sockets []socket
+		var first run
+		doubt, udp, live := "", false, false
 		for _, m := range g.members {
 			o := owner{kind: ownerContainer, name: m.ID}
 			listed[m.ID] = true
+			switch m.State {
+			case "exited": // down for good; one that restarts is in another state
+				continue
+			case "running":
+			default:
+				doubt = cmp.Or(doubt, "stopped")
+			}
+			live = true
+			// What a container calls sshd is the container's business: no
+			// exception for it.
+			if p, ok := view.first[o]; ok && (first.pid == 0 || p.pid < first.pid) {
+				first = run{pid: p.pid, exe: p.exe}
+			}
+			udp = udp || view.udp[o]
 			sockets = append(sockets, view.sockets[o]...)
-			program = cmp.Or(program, programs[o])
+			for _, p := range m.Ports {
+				switch {
+				// Reachable in the container's network, where nobody here
+				// can ask.
+				case p.PublicPort == 0:
+					doubt = cmp.Or(doubt, "private_port")
+				case p.Type == "udp":
+					udp = udp || p.PublicPort != 53
+				default:
+					sockets = append(sockets, socket{proto: p.Type, addr: p.IP, port: p.PublicPort})
+				}
+			}
 		}
-		add(g.id, program, false, sockets)
+		if live {
+			add(g.id, first, nil, sockets, udp, false, false, doubt)
+		}
 	}
+	// Podman, containerd or a second Docker daemon: what such a container
+	// listens on inside its own network is not known here.
 	for _, o := range view.owners(ownerContainer) {
 		if !listed[o.name] {
-			add(serviceID(nodeID, "container", truncateString(o.name, 12)), programs[o], false, view.sockets[o])
+			first := runOf(o)
+			first.exact = false
+			add(serviceID(nodeID, "container", truncateString(o.name, 12)), first, nil, view.sockets[o], view.udp[o], false, false, "unknown_service")
 		}
 	}
+	c.udpSeen = seenUDP
 	slices.SortFunc(out, func(a, b localService) int { return cmp.Compare(a.id, b.id) })
 	return out
 }
@@ -360,12 +472,6 @@ func (c *CertCollector) localAddrs() map[netip.Addr]bool {
 // handshakeFunc asks one listener for the certificate it presents for a name.
 type handshakeFunc func(ctx context.Context, address, serverName string) (*x509.Certificate, error)
 
-// dialError is a connection that was never made. Whatever went wrong on this
-// side says nothing about the listener.
-type dialError struct{ error }
-
-func (e dialError) Unwrap() error { return e.error }
-
 // tlsHandshake opens one connection, reads the leaf and closes with a
 // close_notify. Nothing is verified, because the certificate is the data here
 // and nothing is sent over the connection.
@@ -373,7 +479,7 @@ func tlsHandshake(ctx context.Context, address, serverName string) (*x509.Certif
 	var dialer net.Dialer
 	raw, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
-		return nil, dialError{fmt.Errorf("dial %s: %w", address, err)}
+		return nil, fmt.Errorf("dial %s: %w", address, err)
 	}
 	conn := tls.Client(raw, &tls.Config{
 		ServerName:         serverName,
@@ -394,44 +500,37 @@ func tlsHandshake(ctx context.Context, address, serverName string) (*x509.Certif
 	return certs[0], nil
 }
 
-type lookState int
-
-const (
-	lookDone   lookState = iota // every name it was asked for got an answer
-	lookSilent                  // it said nothing in time, or could not be reached
-	lookCut                     // the pass ended first
-)
-
-// listenerLook is what one listener showed during a pass.
+// listenerLook is what one listener showed during a pass. Only two answers
+// settle a name: a handshake that completed, and bytes that are not TLS.
 type listenerLook struct {
-	state  lookState
-	every  bool            // it refused or does not speak TLS: no name would get a certificate
-	asked  map[string]bool // names it answered, with a certificate or without
+	plain  bool            // it does not speak TLS, so no name would get a certificate
+	done   map[string]bool // names a handshake completed for
 	leaves []*certLeaf     // the distinct certificates it presented
+	failed string          // why a name got no such answer
 }
 
 // consumerPass is the result of one round of handshakes. It is not changed
 // after the pass hands it over.
 type consumerPass struct {
-	key       string
-	at        time.Time
-	names     map[string]bool // every name of the round
-	perLook   int             // names each listener was asked for at most
-	listeners map[netip.AddrPort]listenerLook
-	targets   map[CertTarget]*certLeaf // nil for a target that presented nothing
+	key     string
+	at      time.Time
+	names   map[string]bool         // the names every listener was asked for
+	looks   map[string]listenerLook // by the key of the listener
+	targets map[CertTarget]*certLeaf
 }
 
 // passPlan is what a pass is to do.
 type passPlan struct {
 	key       string
-	listeners []netip.AddrPort
-	names     []string // the most urgent lineage first
+	listeners []listener
+	names     []string // of the most urgent lineage first; maxAsks of them are asked
 	targets   []CertTarget
 }
 
-// runPass asks every listener for every name, one connection per listener at
-// a time, and then the targets. It stops asking a listener that stays silent
-// or shows that it does not speak TLS, and it never asks twice.
+// runPass asks every address for the names, one connection per address at a
+// time, and then the targets. It stops asking an address that stays silent,
+// cannot be reached or shows that it does not speak TLS, and it never asks
+// twice.
 func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time) *consumerPass {
 	handshake, perHandshake := c.handshake, c.handshakeTimeout
 	if handshake == nil {
@@ -440,39 +539,47 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 	if perHandshake <= 0 {
 		perHandshake = handshakeTimeout
 	}
-	ask := func(address, name string) (*certLeaf, lookState, bool) {
+	names := plan.names[:min(len(plan.names), maxAsks)]
+	result := &consumerPass{
+		key: plan.key, at: at, names: map[string]bool{},
+		looks: make(map[string]listenerLook, len(plan.listeners)), targets: map[CertTarget]*certLeaf{},
+	}
+	for _, n := range names {
+		result.names[n] = true
+	}
+	// ask returns the certificate, or why there is none: "plain" for bytes
+	// that are not TLS, otherwise the reason the name stays open.
+	ask := func(address, name string) (*certLeaf, string) {
 		hctx, cancel := context.WithTimeout(ctx, perHandshake)
 		defer cancel()
 		cert, err := handshake(hctx, address, name)
-		var timeout net.Error
 		var notTLS tls.RecordHeaderError
-		var unconnected dialError
+		var network net.Error
+		var op *net.OpError
 		switch {
 		case err == nil:
-			return newCertLeaf(cert), lookDone, false
+			return newCertLeaf(cert), ""
 		case over(ctx):
-			return nil, lookCut, false
-		case errors.Is(err, syscall.ECONNREFUSED), errors.As(err, &notTLS):
-			return nil, lookDone, true
-		case errors.As(err, &unconnected), errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
-			return nil, lookSilent, false
+			return nil, "time_budget"
+		case errors.As(err, &notTLS):
+			return nil, "plain"
+		// Silence, or a connection that was never made, which says nothing
+		// about the listener.
+		case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout(),
+			errors.As(err, &op) && op.Op == "dial":
+			return nil, "no_answer"
 		}
-		return nil, lookDone, false // an alert, a close or a reset: its answer
+		return nil, "tls_refused" // an alert, a close or a reset
 	}
 
-	result := &consumerPass{
-		key: plan.key, at: at, names: map[string]bool{},
-		listeners: make(map[netip.AddrPort]listenerLook, len(plan.listeners)),
-		targets:   map[CertTarget]*certLeaf{},
+	byAddr := map[netip.AddrPort][]string{}
+	var addrs []netip.AddrPort
+	for _, l := range plan.listeners {
+		if _, seen := byAddr[l.at]; !seen {
+			addrs = append(addrs, l.at)
+		}
+		byAddr[l.at] = append(byAddr[l.at], l.key)
 	}
-	for _, n := range plan.names {
-		result.names[n] = true
-	}
-	if len(plan.listeners) > 0 {
-		result.perLook = max(1, maxHandshakes/len(plan.listeners))
-	}
-	names := plan.names[:min(len(plan.names), result.perLook)]
-
 	var mu sync.Mutex
 	var workers sync.WaitGroup
 	queue := make(chan netip.AddrPort)
@@ -480,34 +587,45 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for listener := range queue {
-				look := listenerLook{asked: map[string]bool{}}
+			for addr := range queue {
+				look := listenerLook{done: map[string]bool{}}
 				seen := map[string]bool{}
+			asking:
 				for _, name := range names {
-					leaf, state, every := ask(listener.String(), name)
-					if look.state, look.every = state, every; state != lookDone || every {
-						break
-					}
-					look.asked[name] = true
-					if leaf != nil && !seen[leaf.SHA256] {
-						seen[leaf.SHA256] = true
-						look.leaves = append(look.leaves, leaf)
+					leaf, why := ask(addr.String(), name)
+					switch why {
+					case "":
+						look.done[name] = true
+						if !seen[leaf.SHA256] {
+							seen[leaf.SHA256] = true
+							look.leaves = append(look.leaves, leaf)
+						}
+					case "plain":
+						look.plain = true
+						break asking
+					case "tls_refused": // another name may still get a certificate
+						look.failed = cmp.Or(look.failed, why)
+					default:
+						look.failed = why
+						break asking
 					}
 				}
 				mu.Lock()
-				result.listeners[listener] = look
+				for _, key := range byAddr[addr] {
+					result.looks[key] = look
+				}
 				mu.Unlock()
 			}
 		}()
 	}
-	for _, l := range plan.listeners {
-		queue <- l
+	for _, addr := range addrs {
+		queue <- addr
 	}
 	close(queue)
 	workers.Wait()
 
 	for _, t := range plan.targets {
-		if leaf, _, _ := ask(t.Address, t.ServerName); leaf != nil {
+		if leaf, _ := ask(t.Address, t.ServerName); leaf != nil {
 			result.targets[t] = leaf
 		} else if !over(ctx) {
 			result.targets[t] = nil
@@ -531,18 +649,34 @@ type consumer struct {
 	current *bool
 }
 
-// findConsumers finds who serves leaf, and says why the answer may be incomplete.
-// The reason is empty when every local service that could serve it was looked
-// at.
-func findConsumers(leaf *certLeaf, known map[string]bool, services []localService, skipped map[netip.AddrPort]bool,
-	configs map[*tlsProgram]programConfig, pass *consumerPass) ([]consumer, string) {
-	reasons := map[string]bool{}
+// doubtOrder is the order in which the reason of a lineage is picked when
+// several things leave it open.
+var doubtOrder = []string{
+	"units_unknown", "containers_unknown", "pending", "time_budget", "limit", "pool", "not_local", "socket_activated",
+	"stopped", "private_port", "udp_listener", "no_answer", "tls_refused", "unknown_service", "wildcard", "no_name",
+}
+
+// firstDoubt returns the one of two reasons that comes first in doubtOrder.
+func firstDoubt(a, b string) string {
+	if a == "" || (b != "" && slices.Index(doubtOrder, b) < slices.Index(doubtOrder, a)) {
+		return b
+	}
+	return a
+}
+
+// findConsumers finds who serves leaf, and lists the services that are not
+// accounted for, each with its reason. A service is accounted for when it is
+// linked to the lineage, which settles what it does with it, or when nothing
+// about it is in doubt and every listener it has answered every name of the
+// lineage with a completed handshake or with bytes that are not TLS.
+func findConsumers(leaf *certLeaf, known map[string]bool, services []localService, skipped map[string]bool,
+	configs map[*tlsProgram][]*certLeaf, pass *consumerPass) ([]consumer, map[string]string) {
+	names, _ := leaf.askNames()
+	open := map[string]string{}
 	var out []consumer
-	names := leaf.probeNames()
 	for _, s := range services {
-		config, hasConfig := configs[s.program]
-		configured := false
-		for _, named := range config.leaves {
+		linked := false
+		for _, named := range configs[s.program] {
 			if is, current := leaf.version(named, known); is {
 				// The file is what the service will load, not what it has
 				// loaded: only an old copy says something about the service.
@@ -550,65 +684,40 @@ func findConsumers(leaf *certLeaf, known map[string]bool, services []localServic
 				if !current {
 					c.current = &current
 				}
-				out, configured = append(out, c), true
+				out, linked = append(out, c), true
 			}
 		}
-		if s.far {
-			reasons["not_local"] = true
-		}
-		presented := false
-		for _, at := range s.tcp {
-			if skipped[at] {
-				reasons["limit"] = true
-				continue
+		why := s.doubt
+		for _, l := range s.listeners {
+			var look listenerLook
+			asked := false
+			if pass != nil && !skipped[l.key] {
+				look, asked = pass.looks[l.key]
 			}
-			if pass == nil {
-				reasons["pending"] = true
-				continue
-			}
-			look, asked := pass.listeners[at]
-			if !asked {
-				reasons["pending"] = true // a listener that appeared after the pass began
-				continue
-			}
-			presented = presented || len(look.leaves) > 0
-			serves := false
 			for _, shown := range look.leaves {
 				if is, current := leaf.version(shown, known); is {
-					out = append(out, consumer{service: s.id, port: int(at.Port()), current: &current})
-					serves = true
+					out, linked = append(out, consumer{service: s.id, port: int(l.at.Port()), current: &current}), true
 				}
 			}
-			answered := look.every || serves || slices.ContainsFunc(names, func(n string) bool { return look.asked[n] })
 			switch {
-			case answered:
-			case look.state == lookCut:
-				reasons["time_budget"] = true
-			// Silence is an answer only from a service whose configuration
-			// names every certificate it has.
-			case look.state == lookSilent && (!hasConfig || !config.complete):
-				reasons["no_answer"] = true
-			case look.state == lookSilent:
-			case slices.ContainsFunc(names, func(n string) bool { return pass.names[n] }):
-				reasons["limit"] = true // more names than one listener is asked for
-			case len(names) == 0:
-				reasons["no_name"] = true // nothing a client could ask for
-			default:
-				reasons["pending"] = true // a lineage that appeared after the pass began
+			case skipped[l.key]:
+				why = firstDoubt(why, "limit")
+			case !asked: // no pass yet, or a listener that appeared after it began
+				why = firstDoubt(why, "pending")
+			case look.plain || !slices.ContainsFunc(names, func(n string) bool { return !look.done[n] }):
+			case look.failed != "":
+				why = firstDoubt(why, look.failed)
+			case len(pass.names) < maxAsks: // a lineage that appeared after the pass began
+				why = firstDoubt(why, "pending")
+			default: // more names on this host than one listener is asked for
+				why = firstDoubt(why, "limit")
 			}
 		}
-		// QUIC cannot be asked. The configuration tells, or the certificate a
-		// one-certificate program presents over TCP.
-		if s.quic && s.known && !configured && (!hasConfig || !config.complete) && (s.program == nil || !s.program.oneCert || !presented) {
-			reasons["config_unknown"] = true
+		if why != "" && !linked {
+			open[s.id] = why
 		}
 	}
-	for _, r := range []string{"pending", "time_budget", "limit", "not_local", "no_answer", "config_unknown", "no_name"} {
-		if reasons[r] {
-			return mergeConsumers(out), r
-		}
-	}
-	return mergeConsumers(out), ""
+	return mergeConsumers(out), open
 }
 
 // mergeConsumers keeps one entry per service and port. A handshake says more

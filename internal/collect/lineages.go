@@ -9,9 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -27,13 +25,17 @@ const (
 	acmeHomeDir       = "/root/.acme.sh"
 	caddyStoreDir     = "/var/lib/caddy/.local/share/caddy/certificates"
 
-	// maxCertFileBytes holds a leaf with a long chain behind it many times over.
-	maxCertFileBytes = 256 << 10
-	// maxLineages is below the server's 512 entities per batch.
+	// maxCertFileBytes holds a leaf with a long chain behind it several times.
+	maxCertFileBytes = 64 << 10
+	maxSettingBytes  = 64 << 10
+	// maxLineages is below the server's 512 entities per batch. The server
+	// reads a list of this length as cut.
 	maxLineages = 500
-	// maxCertNameBytes bounds dns_names of one certificate, so that 500
-	// lineages stay below the 2 MiB the server accepts.
+	// maxCertNameBytes bounds dns_names of one certificate.
 	maxCertNameBytes = 2 << 10
+	// maxLineageNames is how many names of one lineage a listener is asked
+	// for. A lineage with more cannot be shown to be unused.
+	maxLineageNames = 8
 )
 
 var (
@@ -58,7 +60,7 @@ type certLeaf struct {
 	SHA256    string    `json:"sha256"`
 	Truncated bool      `json:"truncated,omitempty"` // dns_names is cut
 
-	names string // every name, for comparing two certificates
+	names []string // every name, sorted, for comparing two certificates
 }
 
 func newCertLeaf(c *x509.Certificate) *certLeaf {
@@ -71,18 +73,16 @@ func newCertLeaf(c *x509.Certificate) *certLeaf {
 		NotAfter:  c.NotAfter.UTC(),
 		SHA256:    hex.EncodeToString(sum[:]),
 	}
-	all := make([]string, 0, len(c.DNSNames))
 	for _, n := range c.DNSNames {
-		all = append(all, strings.ToLower(strings.ToValidUTF8(n, "_")))
+		l.names = append(l.names, strings.ToLower(strings.ToValidUTF8(n, "_")))
 	}
-	if len(all) == 0 && c.Subject.CommonName != "" {
-		all = append(all, strings.ToLower(l.SubjectCN))
+	if len(l.names) == 0 && c.Subject.CommonName != "" {
+		l.names = append(l.names, strings.ToLower(l.SubjectCN))
 	}
-	slices.Sort(all)
-	all = slices.Compact(all)
-	l.names = strings.Join(all, "\n")
+	slices.Sort(l.names)
+	l.names = slices.Compact(l.names)
 	size := 0
-	for _, n := range all {
+	for _, n := range l.names {
 		if size += len(n) + 3; size > maxCertNameBytes {
 			l.Truncated = true
 			break
@@ -92,39 +92,46 @@ func newCertLeaf(c *x509.Certificate) *certLeaf {
 	return l
 }
 
-// version says whether other is this certificate (current) or an earlier
+// version says whether other is this certificate (current) or may be another
 // issue of it. A certificate is often copied out of its manager's directory
-// and served from the copy, so the file's place says nothing: the fingerprint
-// does, and for an older copy the names do.
+// and served from the copy, and a renewal may add or drop names, so one name
+// in common is enough to suspect a copy. A wrong link costs a look; a missing
+// one would let the certificate read as unused.
 func (l *certLeaf) version(other *certLeaf, known map[string]bool) (is, current bool) {
 	switch {
 	case other.SHA256 == l.SHA256:
 		return true, true
-	case known[other.SHA256]: // the file of another lineage with the same names
+	case known[other.SHA256]: // the file of another lineage that holds the name too
 		return false, false
 	}
-	return other.names == l.names && !other.NotBefore.After(l.NotBefore), false
+	return slices.ContainsFunc(l.names, func(n string) bool {
+		_, shared := slices.BinarySearch(other.names, n)
+		return shared
+	}), false
 }
 
-// probeNames picks the names to ask a listener for. A wildcard cannot be
-// asked for, so a name under it stands in.
-func (l *certLeaf) probeNames() []string {
-	var plain, wild []string
-	for _, n := range strings.Split(l.names, "\n") {
-		if base, ok := strings.CutPrefix(n, "*."); ok {
-			n = "lattice-probe." + base
-			if sniNameRe.MatchString(n) {
-				wild = append(wild, n)
-			}
-		} else if sniNameRe.MatchString(n) {
-			plain = append(plain, n)
+// askNames lists the names to ask a listener for, and says why the answers
+// cannot show the certificate to be unused, if they cannot: a name under a
+// wildcard stands in for all of them, and a server may hold the wildcard for
+// another one.
+func (l *certLeaf) askNames() (names []string, doubt string) {
+	for _, n := range l.names {
+		if base, wild := strings.CutPrefix(n, "*."); wild {
+			n, doubt = "lattice-probe."+base, cmp.Or(doubt, "wildcard")
 		}
+		if !sniNameRe.MatchString(n) {
+			doubt = cmp.Or(doubt, "no_name")
+			continue
+		}
+		names = append(names, n)
 	}
-	if cn := strings.ToLower(l.SubjectCN); slices.Contains(plain, cn) {
-		plain = slices.Insert(slices.DeleteFunc(plain, func(n string) bool { return n == cn }), 0, cn)
+	switch {
+	case len(names) == 0:
+		doubt = "no_name"
+	case len(names) > maxLineageNames:
+		names, doubt = names[:maxLineageNames], cmp.Or(doubt, "limit")
 	}
-	names := append(plain, wild...)
-	return names[:min(len(names), maxNamesPerLineage)]
+	return names, doubt
 }
 
 // lineage is one certificate a manager keeps renewing under one name.
@@ -145,78 +152,52 @@ func (l lineage) id(nodeID string) string {
 	return entityID("cert:"+nodeID+"/lineage/"+l.manager, l.name)
 }
 
-// open is the one place where this collector opens a file. A name that looks
-// like a private key is refused whatever asked for it.
-func (c *CertCollector) open(path string) (*os.File, error) {
-	base := strings.ToLower(filepath.Base(path))
-	if strings.HasSuffix(base, ".key") || strings.Contains(base, "privkey") || strings.Contains(base, "private") {
-		return nil, fmt.Errorf("open %s: looks like a private key", path)
-	}
-	if c.opened != nil {
-		c.opened(path)
-	}
-	return os.Open(filepath.Join(c.Root, path)) // #nosec G304 -- fixed public files of certificate managers, and certificate files a local server names
-}
-
-func (c *CertCollector) readDir(path string) ([]fs.DirEntry, error) {
-	return os.ReadDir(filepath.Join(c.Root, path))
-}
-
-// readLeaf reads the first certificate of a PEM file, which is the leaf in
-// every layout the managers and servers use.
-func (c *CertCollector) readLeaf(path string) (*certLeaf, error) {
-	f, err := c.open(path)
+// leaf reads the certificate a PEM file starts with, which is the leaf in
+// every layout the managers and servers use. A file that starts with anything
+// else, a key before the certificate for example, is not read further.
+func (f *hostFiles) leaf(path string) (*certLeaf, error) {
+	raw, err := f.read(path, maxCertFileBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxCertFileBytes))
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("read %s: does not start with a certificate: %w", path, errUnfit)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %v: %w", path, err, errUnfit)
 	}
-	for {
-		var block *pem.Block
-		if block, raw = pem.Decode(raw); block == nil {
-			return nil, fmt.Errorf("read %s: no certificate in it", path)
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", path, err)
-		}
-		return newCertLeaf(cert), nil
-	}
+	return newCertLeaf(cert), nil
 }
 
 // setting returns the first value of key in a "key = value" file, without its
 // quotes. The files it reads hold account ids and paths, so only the one value
 // asked for leaves this function.
-func (c *CertCollector) setting(path, key string) string {
-	f, err := c.open(path)
-	if err != nil {
-		return ""
+func (f *hostFiles) setting(path, key string) (string, error) {
+	file, err := f.open(path, maxSettingBytes)
+	if absent(err) {
+		return "", nil
 	}
-	defer func() { _ = f.Close() }()
-	lines := bufio.NewScanner(f)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	lines := bufio.NewScanner(file)
 	for lines.Scan() {
 		k, v, ok := strings.Cut(lines.Text(), "=")
 		if ok && strings.TrimSpace(k) == key {
-			return strings.Trim(strings.TrimSpace(v), `'"`)
+			return strings.Trim(strings.TrimSpace(v), `'"`), nil
 		}
 	}
-	return ""
+	return "", lines.Err()
 }
 
 // subdirs lists the directories of a store. A store that is not there holds
 // nothing; one that cannot be read is a failure, because the node may keep
 // certificates in it.
-func (c *CertCollector) subdirs(path string) ([]string, error) {
-	entries, err := c.readDir(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+func (f *hostFiles) subdirs(path string) ([]string, error) {
+	entries, err := f.names(path)
 	if err != nil {
 		return nil, fmt.Errorf("read certificate store %s: %w", path, err)
 	}
@@ -230,67 +211,91 @@ func (c *CertCollector) subdirs(path string) ([]string, error) {
 	return out, nil
 }
 
-// readLineages lists what certbot, acme.sh and caddy keep on this host.
-func (c *CertCollector) readLineages() ([]lineage, error) {
+// readLineages lists what certbot, acme.sh and caddy keep on this host. A
+// file that is missing or is no certificate is a fact about the host; any
+// other failure is one of the scan, because a lineage left out here would
+// read as a host that does not have it.
+func readLineages(f *hostFiles) ([]lineage, error) {
 	var out []lineage
-	add := func(manager, name, certPath, authenticator string) {
+	// add reads one lineage. optional is for stores that keep other
+	// directories next to their lineages.
+	add := func(manager, name, certPath, settings, key string, optional bool) error {
 		l := lineage{manager: manager, name: strings.ToValidUTF8(name, "_"), renewal: certRenewal{Manager: manager}}
-		if authenticatorRe.MatchString(authenticator) {
-			l.renewal.Authenticator = authenticator
+		leaf, err := f.leaf(certPath)
+		switch {
+		case err == nil:
+			l.leaf = leaf
+		case !absent(err):
+			return fmt.Errorf("read lineage %s of %s: %w", name, manager, err)
+		case optional && errors.Is(err, fs.ErrNotExist):
+			return nil
 		}
-		// A file that is no certificate is still a lineage, one that needs a look.
-		l.leaf, _ = c.readLeaf(certPath)
+		if settings != "" {
+			value, err := f.setting(settings, key)
+			if err != nil {
+				return fmt.Errorf("read lineage %s of %s: %w", name, manager, err)
+			}
+			if manager == "acme.sh" {
+				value = acmeAuthenticator(value)
+			}
+			if authenticatorRe.MatchString(value) {
+				l.renewal.Authenticator = value
+			}
+		}
 		out = append(out, l)
+		return nil
 	}
 
-	names, err := c.subdirs(certbotLiveDir)
+	names, err := f.subdirs(certbotLiveDir)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		add("certbot", name, filepath.Join(certbotLiveDir, name, "cert.pem"),
-			c.setting(filepath.Join(certbotRenewalDir, name+".conf"), "authenticator"))
+		if err := add("certbot", name, filepath.Join(certbotLiveDir, name, "cert.pem"),
+			filepath.Join(certbotRenewalDir, name+".conf"), "authenticator", false); err != nil {
+			return nil, err
+		}
 	}
 
-	if names, err = c.subdirs(acmeHomeDir); err != nil {
+	if names, err = f.subdirs(acmeHomeDir); err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		domain := strings.TrimSuffix(name, "_ecc")
-		certPath := filepath.Join(acmeHomeDir, name, domain+".cer")
 		// acme.sh keeps its CA accounts, hooks and unfinished orders next to
 		// the lineages.
-		if _, err := os.Stat(filepath.Join(c.Root, certPath)); err != nil {
-			continue
+		domain := strings.TrimSuffix(name, "_ecc")
+		if err := add("acme.sh", name, filepath.Join(acmeHomeDir, name, domain+".cer"),
+			filepath.Join(acmeHomeDir, name, domain+".conf"), "Le_Webroot", true); err != nil {
+			return nil, err
 		}
-		add("acme.sh", name, certPath, acmeAuthenticator(c.setting(filepath.Join(acmeHomeDir, name, domain+".conf"), "Le_Webroot")))
 	}
 
-	issuers, err := c.subdirs(caddyStoreDir)
+	issuers, err := f.subdirs(caddyStoreDir)
 	if err != nil {
 		return nil, err
 	}
 	caddy := map[string]int{}
 	for _, issuer := range issuers {
-		if names, err = c.subdirs(filepath.Join(caddyStoreDir, issuer)); err != nil {
+		if names, err = f.subdirs(filepath.Join(caddyStoreDir, issuer)); err != nil {
 			return nil, err
 		}
 		for _, name := range names {
-			certPath := filepath.Join(caddyStoreDir, issuer, name, name+".crt")
-			if _, err := os.Stat(filepath.Join(c.Root, certPath)); err != nil {
+			before := len(out)
+			if err := add("caddy", name, filepath.Join(caddyStoreDir, issuer, name, name+".crt"), "", "", true); err != nil {
+				return nil, err
+			}
+			if len(out) == before {
 				continue
 			}
-			add("caddy", name, certPath, "")
 			// caddy asks a second CA when the first fails, and then holds the
 			// name twice. It serves the later one.
-			added := len(out) - 1
 			if first, dup := caddy[name]; !dup {
-				caddy[name] = added
+				caddy[name] = before
 			} else {
-				if a, b := out[first].leaf, out[added].leaf; a == nil || (b != nil && b.NotBefore.After(a.NotBefore)) {
-					out[first] = out[added]
+				if a, b := out[first].leaf, out[before].leaf; a == nil || (b != nil && b.NotBefore.After(a.NotBefore)) {
+					out[first] = out[before]
 				}
-				out = out[:added]
+				out = out[:before]
 			}
 		}
 	}
@@ -312,10 +317,10 @@ func acmeAuthenticator(webroot string) string {
 
 // crontabMentions reports whether a line of one of the crontabs runs what the
 // needles name. It is nil when a crontab exists and cannot be read.
-func (c *CertCollector) crontabMentions(paths []string, needles ...string) *bool {
+func (f *hostFiles) crontabMentions(paths []string, needles ...string) *bool {
 	found, unknown := false, false
 	for _, path := range paths {
-		f, err := c.open(path)
+		file, err := f.open(path, maxSettingBytes)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -323,7 +328,7 @@ func (c *CertCollector) crontabMentions(paths []string, needles ...string) *bool
 			unknown = true
 			continue
 		}
-		lines := bufio.NewScanner(f)
+		lines := bufio.NewScanner(file)
 	scan:
 		for lines.Scan() {
 			line := strings.TrimSpace(lines.Text())
@@ -337,7 +342,8 @@ func (c *CertCollector) crontabMentions(paths []string, needles ...string) *bool
 			}
 			found = true
 		}
-		_ = f.Close()
+		unknown = unknown || lines.Err() != nil
+		_ = file.Close()
 	}
 	if !found && unknown {
 		return nil

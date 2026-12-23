@@ -145,7 +145,7 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 
 	// Docker being unreadable costs the links into containers, not the units.
 	containers, _ := c.Roster.containers(ctx, cache, view)
-	b.links = c.Fronts.edges(nodeID, view, c.units, groupContainers(nodeID, containers))
+	b.links = c.Fronts.edges(ctx, nodeID, view, c.units, groupContainers(nodeID, containers))
 	return b.batch()
 }
 

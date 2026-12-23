@@ -48,18 +48,27 @@ entry per lineage: the names, validity and fingerprint read from the public
 file, whether a timer, a crontab line or a running caddy still renews it, and
 which local services serve it. Every ten minutes it reads the files; every six
 hours, or when a lineage or a listener changed, it asks each local TCP listener
-for the certificate it presents, one connection at a time per listener, two
-seconds each, at most 64 listeners and 20 seconds in all, and never an address
-the host does not have. sshd, sockets that systemd holds for a stopped service
-and loopback pools of more than 16 ports are not asked. A server that listens
-only over QUIC, or stays silent, is judged by the certificate files its
-configuration names (nginx, sing-box, xray, hysteria, dnsproxy, in the places
-their packages use). When a listener or a configuration could not be looked at,
-the entry says so instead of reading as unused. Key files are never opened, and
-no configuration line, path or address leaves the node. `LATTICE_CERT_TARGETS`
-(`host:port@sni`, comma-separated) adds endpoints whose certificate no manager
-on the node keeps. The collector needs root to read the managers' directories;
-without it the collector reports an error and no list.
+for the certificate it presents: one connection at a time per listener, at most
+eight names and two seconds each, at most 64 listeners and 20 seconds in all,
+never an address the host does not have, never sshd and never a socket that
+systemd holds for a service. It also reads the certificate files that the
+configurations of nginx, sing-box, xray, hysteria and dnsproxy name, in the
+places their packages use. Both ways only ever find a use. That nobody uses a
+certificate is reported only when every service of the node is accounted for:
+each running unit, container and long-lived process either answered every name
+of the lineage with a completed handshake or with something that is not TLS, or
+is on a short built-in list of operating-system units and programs that serve
+nothing. A unit that is enabled and stopped, a UDP listener other than DNS, a
+port a container does not publish, a listener that stays silent, a wildcard, or
+a list the agent could not read each leave the entry as not known, with a
+reason. `lattice-agent -print-facts` writes to stderr which services it could
+not account for. Files are opened through one guarded path: links are followed
+first, a name that can be a key is refused, as is anything that is not a regular
+file, and a certificate file that starts with anything but a certificate is
+dropped. No configuration line, path or address leaves the node.
+`LATTICE_CERT_TARGETS` (`host:port@sni`, comma-separated) adds endpoints whose
+certificate no manager on the node keeps. The collector needs root to read the
+managers' directories; without it the collector reports an error and no list.
 
 The same snapshot carries sshd facts for SSH Guard under `reality.sshd`: the
 effective `sshd -T` configuration (`password_authentication`,

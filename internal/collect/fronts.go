@@ -1,9 +1,8 @@
 package collect
 
 import (
+	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -293,8 +292,8 @@ func splitHostPortDefault(raw string, defaultPort int) (string, int, bool) {
 // FrontConfigs reads the configuration of the forwarders on the host. Only
 // listen addresses, server names and upstream host:port leave the parsers.
 type FrontConfigs struct {
-	ReadFile func(string) ([]byte, error)
-	Glob     func(string) ([]string, error)
+	// Root is put in front of every path. Tests only.
+	Root string
 }
 
 var (
@@ -305,20 +304,18 @@ var (
 // maxLinks and maxServices together stay inside the server's 1024 edges.
 const maxLinks = 500
 
-func (f FrontConfigs) read(globs []string) [][]byte {
-	readFile, glob := f.ReadFile, f.Glob
-	if readFile == nil {
-		readFile = os.ReadFile
-	}
-	if glob == nil {
-		glob = filepath.Glob
-	}
+const maxFrontConfigBytes = 1 << 20
+
+// read returns the files the patterns name. They go through the same opener
+// as every file under a configuration directory, because a pattern like
+// sites-enabled/* names whatever somebody put there, a key included. A file
+// that cannot be read costs its links and nothing else.
+func (f FrontConfigs) read(files *hostFiles, globs []string) [][]byte {
 	var out [][]byte
 	for _, pattern := range globs {
-		files, _ := glob(pattern)
-		sort.Strings(files)
-		for _, file := range files {
-			if raw, err := readFile(file); err == nil && len(raw) <= 1<<20 {
+		names, _ := files.glob(pattern)
+		for _, name := range names {
+			if raw, err := files.read(name, maxFrontConfigBytes); err == nil {
 				out = append(out, raw)
 			}
 		}
@@ -329,7 +326,8 @@ func (f FrontConfigs) read(globs []string) [][]byte {
 // edges links nginx and realm to the local services they forward to. A
 // forwarder that is stopped keeps its links, read from the same files, so that
 // the server can say what its being down affects.
-func (f FrontConfigs) edges(nodeID string, view *hostView, units []unitStatus, containers []containerGroup) []model.GraphEdge {
+func (f FrontConfigs) edges(ctx context.Context, nodeID string, view *hostView, units []unitStatus, containers []containerGroup) []model.GraphEdge {
+	files := newHostFiles(ctx, f.Root, nil)
 	byPort := map[int]string{}
 	for _, o := range view.owners(ownerUnit) {
 		for _, s := range view.sockets[o] {
@@ -390,7 +388,7 @@ func (f FrontConfigs) edges(nodeID string, view *hostView, units []unitStatus, c
 		}
 	}
 
-	nginx := f.read(nginxConfigGlobs)
+	nginx := f.read(files, nginxConfigGlobs)
 	upstreams := map[string][]nginxUpstreamTarget{} // may be defined in another file
 	for _, raw := range nginx {
 		parseNginxUpstreams(raw, upstreams)
@@ -399,7 +397,7 @@ func (f FrontConfigs) edges(nodeID string, view *hostView, units []unitStatus, c
 	for _, raw := range nginx {
 		nginxEdges = append(nginxEdges, parseNginxProxyEdgesWithUpstreams(raw, upstreams)...)
 	}
-	for _, raw := range f.read(realmConfigGlobs) {
+	for _, raw := range f.read(files, realmConfigGlobs) {
 		realmEdges = append(realmEdges, ParseRealmForwardEdges(raw)...)
 	}
 	sortProxyEdges(nginxEdges)

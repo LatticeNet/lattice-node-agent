@@ -383,7 +383,7 @@ func main() {
 				nodeID = "local"
 			}
 		}
-		sched := buildFactScheduler(context.Background(), nodeID, cfg.DisableCollectors, cfg.CertTargets, true)
+		sched := buildFactScheduler(context.Background(), nodeID, cfg.DisableCollectors, cfg.CertTargets, os.Stderr)
 		results := sched.Tick(context.Background(), false)
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -662,7 +662,7 @@ func main() {
 	statsDiscovery := newSingBoxStatsDiscovery()
 	var factSched *collect.Scheduler
 	if cfg.ReportFacts {
-		factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, false)
+		factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, nil)
 	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
@@ -713,7 +713,7 @@ func main() {
 		}
 		traceCollector.resetEndpoint(cfg)
 		if factSched != nil && cfg.NodeID != prevNodeID {
-			factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, false)
+			factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, nil)
 		}
 		if cfg.Server != prevServer {
 			if err := health.run(stepHello, func() error { return sendHello(cfg) }); err != nil {

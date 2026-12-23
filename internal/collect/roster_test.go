@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,8 @@ type fakeProcess struct {
 	exe    string // empty for a kernel thread
 	cgroup string
 	uid    int
+	comm   string // a name the process gave itself, with an exe link nobody can read
+	start  int    // clock ticks since boot; the pid when zero
 }
 
 // host is a machine made of files and canned command output.
@@ -38,13 +41,14 @@ type host struct {
 	docker    string
 	dockerErr error
 	files     map[string]string
+	etc       string // where sync writes files
 	calls     map[string]int
 	roster    *Roster
 	units     *UnitsCollector
 }
 
 func newHost(t *testing.T, processes ...fakeProcess) *host {
-	h := &host{t: t, proc: t.TempDir(), calls: map[string]int{}, files: map[string]string{}, fail: map[string]error{}}
+	h := &host{t: t, proc: t.TempDir(), etc: t.TempDir(), calls: map[string]int{}, files: map[string]string{}, fail: map[string]error{}}
 	h.write("sys/net/ipv4/ip_local_port_range", "32768\t60999\n")
 	for _, p := range processes {
 		h.start(p)
@@ -53,19 +57,23 @@ func newHost(t *testing.T, processes ...fakeProcess) *host {
 		h.calls["docker"]++
 		return []byte(h.docker), h.dockerErr
 	}}
-	h.units = &UnitsCollector{Roster: h.roster, Fronts: FrontConfigs{
-		Glob: func(pattern string) ([]string, error) {
-			var out []string
-			for name := range h.files {
-				if ok, _ := filepath.Match(pattern, name); ok {
-					out = append(out, name)
-				}
-			}
-			return out, nil
-		},
-		ReadFile: func(name string) ([]byte, error) { return []byte(h.files[name]), nil },
-	}}
+	h.units = &UnitsCollector{Roster: h.roster, Fronts: FrontConfigs{Root: h.etc}}
 	return h
+}
+
+// sync puts the configuration files of the test on disk, where the collectors
+// read them.
+func (h *host) sync() {
+	h.t.Helper()
+	for name, content := range h.files {
+		path := filepath.Join(h.etc, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			h.t.Fatal(err)
+		}
+	}
 }
 
 func (h *host) write(name, content string) {
@@ -86,7 +94,12 @@ func (h *host) start(p fakeProcess) {
 	h.write(dir+"/status", fmt.Sprintf("Name:\tx\nUid:\t%d\t%d\t%d\t%d\n", p.uid, p.uid, p.uid, p.uid))
 	h.write(dir+"/cmdline", p.exe+"\x00--token\x00"+secretMarker)
 	h.write(dir+"/environ", "API_KEY="+secretMarker)
-	if p.exe != "" {
+	h.write(dir+"/stat", fmt.Sprintf("%d (a (b) c) S 1 %d %d 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 %d 1000000 100\n", p.pid, p.pid, p.pid, cmp.Or(p.start, p.pid)))
+	switch {
+	case p.comm != "":
+		h.write(dir+"/exe", "") // reading it as a link fails, as it does for another user's process
+		h.write(dir+"/comm", p.comm+"\n")
+	case p.exe != "":
 		if err := os.Symlink(p.exe, filepath.Join(h.proc, dir, "exe")); err != nil {
 			h.t.Fatal(err)
 		}
@@ -124,6 +137,7 @@ func (h *host) run(_ context.Context, name string, args ...string) ([]byte, erro
 // scan runs one cycle and returns the services by id.
 func (h *host) scan(at time.Time) (units, containers map[string]service, unitsErr, containersErr error) {
 	h.t.Helper()
+	h.sync()
 	cache := NewCommandCache(h.run)
 	u, unitsErr := h.units.Collect(context.Background(), "node-1", at, cache)
 	c, containersErr := ContainersCollector{Roster: h.roster}.Collect(context.Background(), "node-1", at, cache)
@@ -554,6 +568,7 @@ func TestAStoppedForwarderKeepsItsLinks(t *testing.T) {
 
 func hashOf(t *testing.T, h *host, at time.Time) string {
 	t.Helper()
+	h.sync()
 	batch, err := h.units.Collect(context.Background(), "node-1", at, NewCommandCache(h.run))
 	if err != nil {
 		t.Fatal(err)

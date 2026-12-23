@@ -54,6 +54,9 @@ type process struct {
 	pid   int
 	exe   string // base name only; the path stays on the node
 	owner owner
+	// linked says that exe is where the kernel's link leads. Without it exe
+	// is the name the process gave itself, which proves nothing.
+	linked bool
 }
 
 // listenSet is what one owner has bound.
@@ -71,6 +74,7 @@ type hostView struct {
 	lasting   map[owner]int     // processes that were there one scan ago
 	sockets   map[owner][]socket
 	highUDP   map[owner][]socket
+	udp       map[owner]bool // holds a UDP socket other than DNS, however briefly
 }
 
 type socket struct {
@@ -131,6 +135,7 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		lasting:   map[owner]int{},
 		sockets:   map[owner][]socket{},
 		highUDP:   map[owner][]socket{},
+		udp:       map[owner]bool{},
 	}
 	pids := make(map[int]string, len(processes))
 	for _, p := range processes { // by pid
@@ -154,6 +159,9 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 			continue
 		}
 		s := socket{proto: e.Proto, addr: e.Address, port: e.Port}
+		if e.Proto == "udp" && e.Port != 53 {
+			v.udp[o] = true
+		}
 		if e.Proto != "udp" || e.Port < low || e.Port > high {
 			v.sockets[o] = append(v.sockets[o], s)
 			continue
@@ -276,7 +284,8 @@ func readProcesses(root string) ([]process, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // a kernel thread, or it has exited
 		}
-		if err == nil {
+		linked := err == nil
+		if linked {
 			exe = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
 		} else {
 			// Not root: another user's exe link is unreadable, its name is not.
@@ -296,7 +305,7 @@ func readProcesses(root string) ([]process, error) {
 		if o.kind == ownerProcess {
 			o.name, o.uid = exe, readUID(dir)
 		}
-		out = append(out, process{pid: pid, exe: exe, owner: o})
+		out = append(out, process{pid: pid, exe: exe, owner: o, linked: linked})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
 	return out, nil
@@ -347,6 +356,27 @@ func ownerOfCgroup(path string) owner {
 		break // a desktop application or terminal in a scope of the user manager
 	}
 	return owner{kind: ownerProcess}
+}
+
+// processStart reads when a process started, in the kernel's clock ticks since
+// boot. With the pid it names one run of a program: a service that was
+// restarted, or replaced by another on the same port, has another.
+func processStart(root string, pid int) (uint64, bool) {
+	raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "stat")) // #nosec G304 -- a fixed file of a numeric pid under /proc
+	if err != nil {
+		return 0, false
+	}
+	// The name in brackets may hold spaces and brackets of its own.
+	i := strings.LastIndex(string(raw), ") ")
+	if i < 0 {
+		return 0, false
+	}
+	fields := strings.Fields(string(raw)[i+2:])
+	if len(fields) < 20 {
+		return 0, false
+	}
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	return start, err == nil
 }
 
 func readUID(dir string) string {
