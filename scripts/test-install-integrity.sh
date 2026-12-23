@@ -1519,13 +1519,16 @@ done
 # The files count in the order of their names, whatever directory they are in,
 # and the env file counts after all of them.
 name=level-order
-level_unit "$name" 'Environment=LATTICE_LEVEL=open'
+level_unit "$name" 'Environment=LATTICE_LEVEL=observe'
 RUN_DROPINS="$KEEP_TMP/run-systemd/lattice-agent-test-$$.service.d"
 mkdir -p "$RUN_DROPINS"
-printf '[Service]\nEnvironment=LATTICE_LEVEL=observe\n' >"$RUN_DROPINS/zz.conf"
-printf '[Service]\nEnvironment=LATTICE_LEVEL=open\n' >"$RUN_DROPINS/override.conf"
+for file in aa override; do printf '[Service]\nEnvironment=LATTICE_LEVEL=open\n' >"$RUN_DROPINS/$file.conf"; done
 run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed"
 expect_setting "$name" LATTICE_LEVEL observe
+level_unit "$name" 'Environment=LATTICE_LEVEL=open'
+printf '[Service]\nEnvironment=LATTICE_LEVEL=private\n' >"$RUN_DROPINS/zz.conf"
+run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed"
+expect_setting "$name" LATTICE_LEVEL private
 level_unit "$name" 'Environment=LATTICE_LEVEL=open' "LATTICE_LEVEL='private'"
 run_systemd "$name" "$KEEP_BIN" || keep_fail "$name" "install failed"
 expect_setting "$name" LATTICE_LEVEL private
