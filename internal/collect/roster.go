@@ -71,6 +71,10 @@ type hostView struct {
 	lasting   map[owner]int     // processes that were there one scan ago
 	sockets   map[owner][]socket
 	highUDP   map[owner][]socket
+	// disputed are the sockets that processes of more than one owner hold,
+	// or a process nobody here knows. Only the certificates need it: what
+	// answers at such an address cannot be credited to one service.
+	disputed map[socket]bool
 }
 
 type socket struct {
@@ -87,8 +91,9 @@ type Roster struct {
 	DockerDir string // default /var/lib/docker/containers
 
 	udpSince  map[string]time.Time
-	lastPIDs  map[int]string // executable by pid, one scan ago
-	hadDocker bool           // a daemon with its data elsewhere
+	lastPIDs  map[int]string       // executable by pid, one scan ago
+	hadDocker bool                 // a daemon with its data elsewhere
+	exited    map[string]time.Time // about when each container that is down went down
 }
 
 func (r *Roster) view(ctx context.Context, at time.Time, cache *CommandCache) (*hostView, error) {
@@ -130,6 +135,7 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		lasting:   map[owner]int{},
 		sockets:   map[owner][]socket{},
 		highUDP:   map[owner][]socket{},
+		disputed:  map[socket]bool{},
 	}
 	pids := make(map[int]string, len(processes))
 	for _, p := range processes { // by pid
@@ -145,14 +151,26 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 	r.lastPIDs = pids
 	low, high := ephemeralRange(root)
 	held := map[string]time.Time{}
+	holders := map[socket]owner{}
 	for _, e := range entries {
+		s := socket{proto: e.Proto, addr: e.Address, port: e.Port}
+		for _, pid := range e.pids {
+			holder, known := v.byPID[pid]
+			if known && holder.kind == ownerInit {
+				continue // it keeps the socket of a service it started
+			}
+			if first, seen := holders[s]; !known || (seen && first != holder) {
+				v.disputed[s] = true
+			} else if !seen {
+				holders[s] = holder
+			}
+		}
 		o, ok := v.byPID[e.PID]
 		// Published container ports belong to the container, and the Docker API
 		// reports them there.
 		if !ok || e.Process == "docker-proxy" {
 			continue
 		}
-		s := socket{proto: e.Proto, addr: e.Address, port: e.Port}
 		if e.Proto != "udp" || e.Port < low || e.Port > high {
 			v.sockets[o] = append(v.sockets[o], s)
 			continue
@@ -363,13 +381,18 @@ func readUID(dir string) string {
 	return "unknown"
 }
 
-// serviceID builds "service:<node>/<supervisor>/<part>...". A part keeps every
-// character the server's id grammar allows. When something had to be replaced
-// or cut, the id ends in a hash of the real parts, so two names that look the
-// same after replacement stay two services.
+// serviceID builds "service:<node>/<supervisor>/<part>...".
 func serviceID(nodeID, supervisor string, parts ...string) string {
+	return entityID("service:"+nodeID+"/"+supervisor, parts...)
+}
+
+// entityID appends the parts to head. A part keeps every character the
+// server's id grammar allows. When something had to be replaced or cut, the id
+// ends in a hash of the real parts, so two names that look the same after
+// replacement stay two entities.
+func entityID(head string, parts ...string) string {
 	changed := false
-	id := "service:" + nodeID + "/" + supervisor
+	id := head
 	for _, part := range parts {
 		if part == "" {
 			changed = true

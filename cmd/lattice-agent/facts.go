@@ -23,7 +23,10 @@ func reportFactsDefault(goos string) bool {
 	return env("LATTICE_REPORT_FACTS", fallback) == "1"
 }
 
-func buildFactScheduler(nodeID, disableCollectors, certTargets string) *collect.Scheduler {
+// buildFactScheduler sets up the collectors. lifetime ends the certificate
+// collector's handshakes when the agent stops; waitForHandshakes is for
+// -print-facts, which has one batch to show.
+func buildFactScheduler(lifetime context.Context, nodeID, disableCollectors, certTargets string, waitForHandshakes bool) *collect.Scheduler {
 	var disabled []string
 	for _, part := range strings.Split(disableCollectors, ",") {
 		switch s := strings.TrimSpace(part); s {
@@ -43,9 +46,10 @@ func buildFactScheduler(nodeID, disableCollectors, certTargets string) *collect.
 		collect.SockMemCollector{},
 		&collect.UnitsCollector{Roster: roster},
 		collect.ContainersCollector{Roster: roster},
-	}
-	if targets := collect.ParseCertTargets(certTargets); len(targets) > 0 {
-		collectors = append(collectors, collect.CertCollector{Targets: targets})
+		&collect.CertCollector{
+			Roster: roster, Targets: collect.ParseCertTargets(certTargets),
+			Lifetime: lifetime, Wait: waitForHandshakes,
+		},
 	}
 	return collect.NewScheduler(collect.SchedulerOptions{
 		NodeID:     nodeID,

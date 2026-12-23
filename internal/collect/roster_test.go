@@ -38,13 +38,14 @@ type host struct {
 	docker    string
 	dockerErr error
 	files     map[string]string
+	etc       string // where sync writes files
 	calls     map[string]int
 	roster    *Roster
 	units     *UnitsCollector
 }
 
 func newHost(t *testing.T, processes ...fakeProcess) *host {
-	h := &host{t: t, proc: t.TempDir(), calls: map[string]int{}, files: map[string]string{}, fail: map[string]error{}}
+	h := &host{t: t, proc: t.TempDir(), etc: t.TempDir(), calls: map[string]int{}, files: map[string]string{}, fail: map[string]error{}}
 	h.write("sys/net/ipv4/ip_local_port_range", "32768\t60999\n")
 	for _, p := range processes {
 		h.start(p)
@@ -53,19 +54,23 @@ func newHost(t *testing.T, processes ...fakeProcess) *host {
 		h.calls["docker"]++
 		return []byte(h.docker), h.dockerErr
 	}}
-	h.units = &UnitsCollector{Roster: h.roster, Fronts: FrontConfigs{
-		Glob: func(pattern string) ([]string, error) {
-			var out []string
-			for name := range h.files {
-				if ok, _ := filepath.Match(pattern, name); ok {
-					out = append(out, name)
-				}
-			}
-			return out, nil
-		},
-		ReadFile: func(name string) ([]byte, error) { return []byte(h.files[name]), nil },
-	}}
+	h.units = &UnitsCollector{Roster: h.roster, Fronts: FrontConfigs{Root: h.etc}}
 	return h
+}
+
+// sync puts the configuration files of the test on disk, where the collectors
+// read them.
+func (h *host) sync() {
+	h.t.Helper()
+	for name, content := range h.files {
+		path := filepath.Join(h.etc, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			h.t.Fatal(err)
+		}
+	}
 }
 
 func (h *host) write(name, content string) {
@@ -124,6 +129,7 @@ func (h *host) run(_ context.Context, name string, args ...string) ([]byte, erro
 // scan runs one cycle and returns the services by id.
 func (h *host) scan(at time.Time) (units, containers map[string]service, unitsErr, containersErr error) {
 	h.t.Helper()
+	h.sync()
 	cache := NewCommandCache(h.run)
 	u, unitsErr := h.units.Collect(context.Background(), "node-1", at, cache)
 	c, containersErr := ContainersCollector{Roster: h.roster}.Collect(context.Background(), "node-1", at, cache)
@@ -506,8 +512,93 @@ tcp LISTEN 0 4096 127.0.0.1:18082 0.0.0.0:* users:(("xray",pid=11,fd=4))
 	}
 }
 
+func TestAStoppedForwarderKeepsItsLinks(t *testing.T) {
+	h := newHost(t, fakeProcess{pid: 11, exe: "/usr/local/bin/xray", cgroup: "/system.slice/xray.service"})
+	h.ss = "tcp LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:* users:((\"xray\",pid=11,fd=3))\n"
+	h.files["/etc/nginx/sites-enabled/default"] = sampleNginxRelayConfig
+	h.files["/etc/realm/a.toml"] = sampleRealmConfig
+	describe := func(enabled string) {
+		h.list = "xray.service loaded active running x\nnginx.service loaded failed failed x\nrealm.service loaded inactive dead x\n"
+		h.show = shown("xray.service", "active", "running", "/etc/systemd/system/xray.service") +
+			shown("nginx.service", "failed", "failed", "/usr/lib/systemd/system/nginx.service", "UnitFileState=enabled", "Type=forking", "Result=exit-code") +
+			shown("realm.service", "inactive", "dead", "/usr/lib/systemd/system/realm.service", "UnitFileState="+enabled)
+	}
+	links := func(after time.Duration) string {
+		t.Helper()
+		got, _, err, _ := h.scan(scanTime.Add(after))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, name := range []string{"nginx", "realm"} {
+			for _, l := range got["service:node-1/systemd/"+name+".service"].links {
+				if l.To != "service:node-1/systemd/xray.service" {
+					t.Errorf("unexpected target %+v", l)
+				}
+				out = append(out, name+" "+l.Rel+" "+l.Attrs["server_name"]+" "+l.Attrs["target_port"])
+			}
+		}
+		return strings.Join(out, ", ")
+	}
+
+	describe("enabled")
+	if got := links(0); got != "nginx proxies_to hk.example.internal 18080, realm forwards_to  18080" {
+		t.Errorf("a failed nginx and a stopped realm: %q", got)
+	}
+	// A unit that is stopped and disabled is not listed, so nothing may point
+	// from it.
+	describe("disabled")
+	if got := links(10 * time.Minute); got != "nginx proxies_to hk.example.internal 18080" {
+		t.Errorf("realm disabled: %q", got)
+	}
+	// nginx started by hand is not the unit's process.
+	h.start(fakeProcess{pid: 20, exe: "/usr/sbin/nginx", cgroup: "/user.slice/user-0.slice/session-1.scope"})
+	if got := links(20 * time.Minute); got != "" {
+		t.Errorf("nginx runs outside its unit: %q", got)
+	}
+}
+
+// JSON writes a byte that is no UTF-8 as a character of three bytes, so a
+// text that is cut first and made valid afterwards grows past the limit it
+// was cut to, and the server refuses the batch with every service in it.
+func TestATextIsMadeValidBeforeItIsCut(t *testing.T) {
+	for text, want := range map[string]string{
+		strings.Repeat("\xff", 300):                           "_",
+		strings.Repeat("a", 200) + strings.Repeat("\xff", 90): strings.Repeat("a", 200) + "_",
+		strings.Repeat("a\xff", 200):                          strings.Repeat("a_", 128),
+		strings.Repeat("账", 100) + "\xe8\xb4":                 strings.Repeat("账", 85),
+	} {
+		raw, _ := json.Marshal(truncateString(text, 256))
+		var got string
+		if err := json.Unmarshal(raw, &got); err != nil || got != want {
+			t.Errorf("%d bytes arrive of a text cut to 256, want %d (%v)", len(got), len(want), err)
+		}
+	}
+
+	odd := strings.Repeat("a", 200) + strings.Repeat("\xff", 90)
+	h := newHost(t, fakeProcess{pid: 11, exe: "/usr/local/bin/xray", cgroup: "/system.slice/xray.service"},
+		fakeProcess{pid: 12, exe: "/opt/app", cgroup: "/system.slice/" + odd + ".service"})
+	h.ss = "tcp LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:* users:((\"xray\",pid=11,fd=3))\n"
+	h.files["/etc/nginx/sites-enabled/default"] = "server {\n listen " + odd + ":443 ssl;\n server_name " + odd + ";\n location / { proxy_pass http://127.0.0.1:18080; }\n}\n"
+	h.list = "xray.service loaded active running x\nnginx.service loaded failed failed x\n" + odd + ".service loaded active running x\n"
+	h.show = shown("xray.service", "active", "running", "/etc/systemd/system/xray.service") +
+		shown("nginx.service", "failed", "failed", "/usr/lib/systemd/system/nginx.service", "UnitFileState=enabled") +
+		shown(odd+".service", "active", "running", "/etc/systemd/system/odd.service")
+	h.docker = `[{"Id":"` + strings.Repeat("01", 32) + `","Names":["/` + odd + `"],"Image":"` + odd + `","State":"running","Status":"Up","Labels":{"org.latticenet.service.owner":"` + odd + `"}}]`
+	h.start(fakeProcess{pid: 9, exe: "/usr/bin/dockerd", cgroup: "/system.slice/docker.service"})
+	units, containers, unitsErr, err := h.scan(scanTime) // which checks both batches the way the server does
+	if unitsErr != nil || err != nil {
+		t.Fatal(unitsErr, err)
+	}
+	links := units["service:node-1/systemd/nginx.service"].links
+	if len(links) != 1 || len(links[0].Attrs["server_name"]) < 200 || len(links[0].Attrs["listen"]) < 200 || len(units) != 3 || len(containers) != 1 {
+		t.Errorf("links %+v, %d units, %d containers", links, len(units), len(containers))
+	}
+}
+
 func hashOf(t *testing.T, h *host, at time.Time) string {
 	t.Helper()
+	h.sync()
 	batch, err := h.units.Collect(context.Background(), "node-1", at, NewCommandCache(h.run))
 	if err != nil {
 		t.Fatal(err)
@@ -737,6 +828,164 @@ func TestAStoppedDockerDoesNotReadAsNoContainers(t *testing.T) {
 	h.write("containers/"+strings.Repeat("01", 32)+"/config.v2.json", "{}")
 	if _, _, _, err := h.scan(scanTime); err == nil {
 		t.Error("containers on disk and no daemon must not report an empty host")
+	}
+}
+
+// dockerAgo words an age the way Docker does in the Status of a container.
+func dockerAgo(d time.Duration) string {
+	if seconds := int(d.Seconds()); seconds < 1 {
+		return "Less than a second"
+	} else if seconds == 1 {
+		return "1 second"
+	} else if seconds < 60 {
+		return fmt.Sprintf("%d seconds", seconds)
+	} else if minutes := int(d.Minutes()); minutes == 1 {
+		return "About a minute"
+	} else if minutes < 60 {
+		return fmt.Sprintf("%d minutes", minutes)
+	} else if hours := int(d.Hours() + 0.5); hours == 1 {
+		return "About an hour"
+	} else if hours < 48 {
+		return fmt.Sprintf("%d hours", hours)
+	} else if hours < 24*7*2 {
+		return fmt.Sprintf("%d days", hours/24)
+	} else if hours < 24*30*2 {
+		return fmt.Sprintf("%d weeks", hours/24/7)
+	} else if hours < 24*365*2 {
+		return fmt.Sprintf("%d months", hours/24/30)
+	}
+	return fmt.Sprintf("%d years", int(d.Hours())/24/365)
+}
+
+// exit is a container for the tests of exit times.
+type exit struct {
+	name, status string
+	at           time.Time // when it went down, for a status worded by dockerAgo
+}
+
+// exitHost is a host with Docker. list sets the containers as Docker words
+// them at a moment; scan returns the containers batch and its hash.
+func exitHost(t *testing.T) (list func(at time.Time, containers ...exit), scan func(at time.Time) (map[string]service, string)) {
+	h := newHost(t, fakeProcess{pid: 9, exe: "/usr/bin/dockerd", cgroup: "/system.slice/docker.service"})
+	list = func(at time.Time, containers ...exit) {
+		var out []string
+		for i, c := range containers {
+			state, status, labels := "exited", c.status, ""
+			if !c.at.IsZero() {
+				status = "Exited (0) " + dockerAgo(at.Sub(c.at)) + " ago"
+			}
+			if strings.HasPrefix(status, "Up") {
+				state = "running"
+			}
+			if project, service, ok := strings.Cut(c.name, "/"); ok {
+				labels = fmt.Sprintf(`,"Labels":{"com.docker.compose.project":"%s","com.docker.compose.service":"%s"}`, project, service)
+			}
+			out = append(out, fmt.Sprintf(`{"Id":"%064d","Names":["/%s-%d"],"State":"%s","Status":"%s"%s}`, i, strings.ReplaceAll(c.name, "/", "-"), i, state, status, labels))
+		}
+		h.docker = "[" + strings.Join(out, ",") + "]"
+	}
+	scan = func(at time.Time) (map[string]service, string) {
+		t.Helper()
+		batch, err := ContainersCollector{Roster: h.roster}.Collect(context.Background(), "node-1", at, NewCommandCache(h.run))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := CanonicalHash(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return services(t, batch), hash
+	}
+	return list, scan
+}
+
+func TestAnExitedContainerSaysSinceWhen(t *testing.T) {
+	list, scan := exitHost(t)
+
+	// Thirty days of scans, with exits of every age the text has a unit for.
+	exits := []exit{
+		{name: "seconds", at: scanTime.Add(-5 * time.Second)}, {name: "minutes", at: scanTime.Add(-90 * time.Second)},
+		{name: "hours", at: scanTime.Add(-100 * time.Minute)}, {name: "days", at: scanTime.Add(-71 * time.Hour)},
+		{name: "weeks", at: scanTime.Add(-20 * 24 * time.Hour)}, {name: "months", at: scanTime.Add(-200 * 24 * time.Hour)},
+		{name: "years", at: scanTime.Add(-800 * 24 * time.Hour)},
+		{name: "stack/web", at: scanTime.Add(-20 * 24 * time.Hour)}, {name: "stack/web", at: scanTime.Add(-50 * time.Hour)},
+		{name: "half/web", at: scanTime.Add(-50 * time.Hour)}, {name: "half/web", status: "Up 3 days"},
+		{name: "foreign", status: "Beendet (0) vor 3 Wochen"}, {name: "endless", status: "Exited (0) 99999999999 years ago"}, {name: "blank"},
+	}
+	list(scanTime, exits...)
+	first, want := scan(scanTime)
+	for id, since := range map[string]string{
+		"container/seconds-0": "2026-12-22T12:00:05Z", "container/minutes-1": "2026-12-22T11:59:10Z", "container/hours-2": "2026-12-22T10:30:10Z",
+		"container/days-3": "2026-12-20T12:30:10Z", "container/weeks-4": "2026-12-08T12:30:10Z", "container/months-5": "2026-06-25T12:30:10Z",
+		"container/years-6":    "2024-12-22T12:30:10Z",
+		"compose/stack/web":    "2026-12-20T12:30:10Z", // the replica that went down last
+		"compose/half/web":     "",                     // one replica still runs
+		"container/foreign-11": "", "container/endless-12": "", "container/blank-13": "",
+	} {
+		if s, ok := first["service:node-1/"+id]; !ok || s.state.Since != since {
+			t.Errorf("%s: since %q, want %q", id, s.state.Since, since)
+		}
+	}
+	for i, at := 0, scanTime; at.Before(scanTime.Add(30 * 24 * time.Hour)); i, at = i+1, at.Add(17*time.Minute) {
+		// Docker answers some seconds into the cycle, never the same number.
+		list(at.Add(time.Duration(i*7%10)*time.Second), exits...)
+		if _, hash := scan(at); hash != want {
+			t.Fatalf("the scan at %s has another hash", at)
+		}
+	}
+
+	// One of them ran again and went down between two scans.
+	at := scanTime.Add(30 * 24 * time.Hour)
+	exits[4].at = at.Add(-20 * time.Second)
+	list(at, exits...)
+	if got, _ := scan(at); got["service:node-1/container/weeks-4"].state.Since != "2027-01-21T11:59:50Z" || got["service:node-1/container/days-3"].state.Since != "2026-12-20T12:30:10Z" {
+		t.Errorf("a newer exit: %q, and the one next to it %q", got["service:node-1/container/weeks-4"].state.Since, got["service:node-1/container/days-3"].state.Since)
+	}
+	// Another was seen running in between.
+	exits[5] = exit{name: "months", status: "Up 2 minutes"}
+	list(at.Add(time.Minute), exits...)
+	if got, _ := scan(at.Add(time.Minute)); got["service:node-1/container/months-5"].state.Since != "" {
+		t.Error("a running container has no exit")
+	}
+	exits[5] = exit{name: "months", status: "Exited (1) 40 seconds ago"}
+	list(at.Add(2*time.Minute), exits...)
+	if got, _ := scan(at.Add(2 * time.Minute)); got["service:node-1/container/months-5"].state.Since != "2027-01-21T12:01:30Z" {
+		t.Errorf("after it ran again: %q", got["service:node-1/container/months-5"].state.Since)
+	}
+}
+
+// Docker words the age some seconds after the scan began. A text written late
+// in one cycle and early in the next must not read as a second exit.
+func TestOneExitIsNotReadAsTwo(t *testing.T) {
+	list, scan := exitHost(t)
+	at := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC).Add(-2 * time.Second)
+	down := exit{name: "job", at: at.Add(-50 * time.Second)}
+	list(at.Add(9*time.Second), down) // "59 seconds ago"
+	first, _ := scan(at)
+	list(at.Add(65*time.Second), down) // "About a minute ago", five seconds before it would say two
+	second, _ := scan(at.Add(65 * time.Second))
+	if a, b := first["service:node-1/container/job-0"].state.Since, second["service:node-1/container/job-0"].state.Since; a != "2027-02-28T23:59:09Z" || b != a {
+		t.Errorf("since %q, then %q", a, b)
+	}
+}
+
+// Whatever the age, a container the agent sees for the first time, as right
+// after its own restart, is not dated before its exit.
+func TestAnExitSeenForTheFirstTimeIsNotDatedBeforeItHappened(t *testing.T) {
+	for _, late := range []time.Duration{0, 9 * time.Second} {
+		list, scan := exitHost(t)
+		var exits []exit
+		for age := 400 * time.Millisecond; age < 900*24*time.Hour; age = age*107/100 + 700*time.Millisecond {
+			exits = append(exits, exit{name: "job", at: scanTime.Add(-age)})
+		}
+		list(scanTime.Add(late), exits...)
+		got, _ := scan(scanTime)
+		for i, e := range exits {
+			since, err := time.Parse(time.RFC3339, got[fmt.Sprintf("service:node-1/container/job-%d", i)].state.Since)
+			if err != nil || since.Before(e.at) || since.After(scanTime.Add(time.Minute)) {
+				t.Errorf("down since %s, and it went down at %s, %s before the scan (%v)", since, e.at, scanTime.Sub(e.at), err)
+			}
+		}
 	}
 }
 

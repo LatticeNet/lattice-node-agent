@@ -26,6 +26,11 @@ type SocketMemEntry struct {
 	RB      uint64 `json:"rb"` // skmem receive buffer limit (bytes)
 	TB      uint64 `json:"tb"` // skmem send buffer limit (bytes)
 	Drops   uint64 `json:"drops"`
+
+	// pids are all processes that hold a socket at this address. PID names
+	// one of them, which is enough for a buffer and not for saying whose
+	// answer comes from there.
+	pids []int
 }
 
 var (
@@ -74,12 +79,12 @@ func ParseSSSocketMem(raw []byte) ([]SocketMemEntry, error) {
 			Port:    port,
 		}
 		for _, m := range ssUsersRe.FindAllStringSubmatch(trimmed, -1) {
-			entry.Process = m[1]
-			entry.PID, _ = strconv.Atoi(m[2])
+			pid, _ := strconv.Atoi(m[2])
+			entry.pids = append(entry.pids, pid)
 			// systemd keeps the socket of a socket-activated service open too;
 			// the service is the one to name.
-			if entry.PID != 1 {
-				break
+			if entry.PID == 0 || entry.PID == 1 {
+				entry.Process, entry.PID = m[1], pid
 			}
 		}
 		if strings.Contains(trimmed, "skmem:") {
@@ -102,6 +107,7 @@ func ParseSSSocketMem(raw []byte) ([]SocketMemEntry, error) {
 				entries[idx].TB = entry.TB
 			}
 			entries[idx].Drops += entry.Drops
+			entries[idx].pids = append(entries[idx].pids, entry.pids...)
 			continue
 		}
 		seen[dedupKey] = len(entries)

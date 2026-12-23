@@ -356,7 +356,7 @@ func main() {
 	flag.BoolVar(&printFacts, "print-facts", false, "run the read-only host fact collectors once, print JSON batches to stdout, and exit")
 	flag.BoolVar(&cfg.ReportFacts, "report-facts", reportFactsDefault(runtime.GOOS), "report services, containers and socket health to /api/agent/facts (on by default on Linux)")
 	flag.StringVar(&cfg.DisableCollectors, "disable-collectors", os.Getenv("LATTICE_DISABLE_COLLECTORS"), "comma-separated collector names to disable (node veto; e.g. containers,units,sockmem,kernelnet,certs)")
-	flag.StringVar(&cfg.CertTargets, "cert-targets", os.Getenv("LATTICE_CERT_TARGETS"), "comma-separated local TLS endpoints to inspect for cert expiry (host:port@sni)")
+	flag.StringVar(&cfg.CertTargets, "cert-targets", os.Getenv("LATTICE_CERT_TARGETS"), "comma-separated TLS endpoints to watch besides the certificates found on this host (host:port@sni)")
 	flag.Parse()
 	if printVersion {
 		fmt.Println(version)
@@ -383,7 +383,7 @@ func main() {
 				nodeID = "local"
 			}
 		}
-		sched := buildFactScheduler(nodeID, cfg.DisableCollectors, cfg.CertTargets)
+		sched := buildFactScheduler(context.Background(), nodeID, cfg.DisableCollectors, cfg.CertTargets, true)
 		results := sched.Tick(context.Background(), false)
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -662,7 +662,7 @@ func main() {
 	statsDiscovery := newSingBoxStatsDiscovery()
 	var factSched *collect.Scheduler
 	if cfg.ReportFacts {
-		factSched = buildFactScheduler(cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets)
+		factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, false)
 	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
@@ -713,7 +713,7 @@ func main() {
 		}
 		traceCollector.resetEndpoint(cfg)
 		if factSched != nil && cfg.NodeID != prevNodeID {
-			factSched = buildFactScheduler(cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets)
+			factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, false)
 		}
 		if cfg.Server != prevServer {
 			if err := health.run(stepHello, func() error { return sendHello(cfg) }); err != nil {

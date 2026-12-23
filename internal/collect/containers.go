@@ -231,6 +231,89 @@ func (g containerGroup) state() serviceState {
 	return worst
 }
 
+var (
+	exitedAgoRe = regexp.MustCompile(`^Exited \(\d+\) (?:(Less than a second)|About (a minute|an hour)|(\d{1,4}) (second|minute|hour|day|week|month|year)s?) ago$`)
+	exitUnits   = map[string]time.Duration{
+		"second": time.Second, "minute": time.Minute, "hour": time.Hour, "day": 24 * time.Hour,
+		"week": 7 * 24 * time.Hour, "month": 30 * 24 * time.Hour, "year": 365 * 24 * time.Hour,
+	}
+)
+
+// exitAge reads "Exited (0) 3 weeks ago": the age Docker shows and the unit
+// it shows it in. The real age is at most one unit more.
+func exitAge(status string) (age, unit time.Duration, ok bool) {
+	m := exitedAgoRe.FindStringSubmatch(status)
+	switch {
+	case m == nil:
+		return 0, 0, false
+	case m[1] != "":
+		return 0, time.Second, true
+	case m[2] == "a minute":
+		return time.Minute, time.Minute, true
+	case m[2] == "an hour":
+		return time.Hour, time.Hour, true
+	}
+	n, _ := strconv.Atoi(m[3])
+	return time.Duration(n) * exitUnits[m[4]], exitUnits[m[4]], true
+}
+
+// exitedSince says, for each exited container, about when it went down.
+// Docker's list has no exit time, only a text that says how long ago, in
+// units that grow with the age, and inspect is not asked because it returns
+// the environment. The time is right to one unit of that text or one scan
+// interval, whichever is larger, and no better: a container that ran again
+// and exited again between two scans may keep the time of its exit before.
+// The one reader compares the time with seven days.
+//
+// A time derived from "3 weeks ago" moves forward with every scan for a week
+// and then jumps back, which would change the batch each time. So the first
+// one is kept for as long as the container stays down, and replaced only when
+// the text can no longer mean the same exit. After a restart of the agent the
+// time is derived again, and can then be earlier than before by up to one
+// unit of the text.
+func (r *Roster) exitedSince(list []DockerContainerSummary, at time.Time) map[string]time.Time {
+	out := map[string]time.Time{}
+	for _, c := range list {
+		if c.State != "exited" {
+			continue
+		}
+		latest, known := r.exited[c.ID]
+		if age, unit, ok := exitAge(c.Status); ok {
+			// The latest the exit can have been: the real age is the shown
+			// one or more, except that Docker wrote the text up to a cycle's
+			// ten seconds after at, and from an hour on rounds to the
+			// nearest hour before it counts.
+			bound := at.Add(-age + 10*time.Second)
+			if unit >= time.Hour {
+				bound = bound.Add(30 * time.Minute)
+			}
+			if earliest := at.Add(-age - unit); !known || earliest.After(latest) {
+				latest = bound
+			}
+		} else if !known {
+			continue // a text nobody here can read
+		}
+		out[c.ID] = latest
+	}
+	r.exited = out
+	return out
+}
+
+// downSince is when the last replica went down, known when all are down.
+func (g containerGroup) downSince(exited map[string]time.Time) string {
+	var last time.Time
+	for _, m := range g.members {
+		down, ok := exited[m.ID]
+		if !ok {
+			return ""
+		}
+		if down.After(last) {
+			last = down
+		}
+	}
+	return last.UTC().Format(time.RFC3339)
+}
+
 // serviceLabelKeys are the org.latticenet.service.* labels that may leave the
 // node. Any other label stays: people put credentials in labels.
 var serviceLabelKeys = []string{"id", "group", "owner", "repo", "critical"}
@@ -256,6 +339,7 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 		return model.FactBatch{}, err
 	}
 	b := newServiceBatch(nodeID, c.Name(), at)
+	exited := c.Roster.exitedSince(list, at)
 	listed := map[string]bool{}
 	for _, g := range groupContainers(nodeID, list) {
 		labels := map[string]string{
@@ -275,7 +359,9 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 			listed[m.ID] = true
 			sockets = append(sockets, view.sockets[owner{kind: ownerContainer, name: m.ID}]...)
 		}
-		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, g.state(), newListenSet(sockets, nil))
+		state := g.state()
+		state.Since = g.downSince(exited)
+		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, state, newListenSet(sockets, nil))
 	}
 	// Podman, containerd or a second Docker daemon: known by its processes only.
 	for _, o := range view.owners(ownerContainer) {
