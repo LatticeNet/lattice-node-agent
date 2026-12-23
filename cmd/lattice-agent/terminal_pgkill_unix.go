@@ -21,6 +21,13 @@ func terminalSetPGID(cmd *exec.Cmd) {
 // killing the single process — it must NEVER issue Kill(-0), which would signal
 // the agent's own process group and take the agent down.
 func terminalKillProcessGroup(cmd *exec.Cmd) {
+	terminalSignalKill(cmd)
+	_ = cmd.Wait()
+}
+
+// terminalSignalKill is terminalKillProcessGroup without the reaping, for a
+// caller that already has a goroutine in cmd.Wait.
+func terminalSignalKill(cmd *exec.Cmd) {
 	if cmd.Process == nil {
 		return
 	}
@@ -29,7 +36,6 @@ func terminalKillProcessGroup(cmd *exec.Cmd) {
 	} else {
 		_ = cmd.Process.Kill()
 	}
-	_ = cmd.Wait()
 }
 
 // resolveGroupKillPgid returns a pgid safe for Kill(-pgid), or 0 ("do not group

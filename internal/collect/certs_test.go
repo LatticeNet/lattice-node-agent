@@ -166,6 +166,9 @@ type certHost struct {
 	mu     sync.Mutex
 	opened []string
 	asked  []string // "address name" of every handshake
+	// asking is how many handshakes are under way at a port, peak the most there
+	// were. The client counts: a server learns of the end of one only later.
+	asking, peak map[string]int
 }
 
 func (h *certHost) command(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -176,7 +179,7 @@ func (h *certHost) command(ctx context.Context, name string, args ...string) ([]
 }
 
 func newCertHost(t *testing.T) *certHost {
-	h := &certHost{host: newHost(t), root: t.TempDir(), pid: 100}
+	h := &certHost{host: newHost(t), root: t.TempDir(), pid: 100, asking: map[string]int{}, peak: map[string]int{}}
 	h.certs = &CertCollector{Roster: h.roster, Root: h.root, Wait: true, handshakeTimeout: 150 * time.Millisecond,
 		interfaceAddrs: func() ([]net.Addr, error) { return nil, nil }}
 	h.certs.opened = func(path string) {
@@ -187,7 +190,15 @@ func newCertHost(t *testing.T) *certHost {
 	h.certs.handshake = func(ctx context.Context, address, name string) (*x509.Certificate, error) {
 		h.mu.Lock()
 		h.asked = append(h.asked, address+" "+name)
+		_, port, _ := net.SplitHostPort(address)
+		h.asking[port]++
+		h.peak[port] = max(h.peak[port], h.asking[port])
 		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			h.asking[port]--
+			h.mu.Unlock()
+		}()
 		return tlsHandshake(ctx, address, name)
 	}
 	h.timers = "ActiveState=active\n\nActiveState=inactive\n\nActiveState=inactive\n"
@@ -305,17 +316,20 @@ func (h *certHost) listens(pid int, proto, address string) {
 
 // endpoint is a real listener on loopback and what clients did to it.
 type endpoint struct {
+	host *certHost
 	port string
 
 	mu          sync.Mutex
 	connections int
-	open, peak  int
 }
 
 func (e *endpoint) count() (connections, peak int) {
+	e.host.mu.Lock()
+	peak = e.host.peak[e.port]
+	e.host.mu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.connections, e.peak
+	return e.connections, peak
 }
 
 // serve accepts connections on an IPv4 loopback port until the test ends, and
@@ -336,7 +350,7 @@ func (h *certHost) serveOn(address string, handle func(net.Conn)) *endpoint {
 		h.t.Skipf("cannot listen on %s: %v", address, err)
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	e := &endpoint{port: port}
+	e := &endpoint{host: h, port: port}
 	var conns sync.WaitGroup
 	done := make(chan struct{})
 	go func() {
@@ -347,8 +361,6 @@ func (h *certHost) serveOn(address string, handle func(net.Conn)) *endpoint {
 			}
 			e.mu.Lock()
 			e.connections++
-			e.open++
-			e.peak = max(e.peak, e.open)
 			e.mu.Unlock()
 			conns.Add(1)
 			go func() {
@@ -359,9 +371,6 @@ func (h *certHost) serveOn(address string, handle func(net.Conn)) *endpoint {
 				}()
 				handle(conn)
 				_ = conn.Close()
-				e.mu.Lock()
-				e.open--
-				e.mu.Unlock()
 			}()
 		}
 	}()

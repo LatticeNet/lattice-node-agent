@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
@@ -249,7 +250,9 @@ func (r *terminalRunner) runStream(ctx context.Context) {
 
 	// Teardown: kill the process group and close the PTY (unblocks the reader),
 	// then join it. Runs on every exit path.
+	release := killGroupWhenDone(ctx, cmd)
 	defer func() {
+		release()
 		terminalKillProcessGroup(cmd)
 		_ = ptmx.Close()
 		<-ptyDone
@@ -488,6 +491,9 @@ func (r *terminalRunner) finishStream(ctx context.Context, reason *string) {
 	if reason != nil {
 		msg = *reason
 	}
+	if msg == "" {
+		msg = frozenReason(ctx)
+	}
 	if msg == "" && ctx.Err() != nil {
 		msg = "agent shutting down"
 	}
@@ -520,6 +526,9 @@ func (r *terminalRunner) dialTerminalStream(ctx context.Context) (*websocket.Con
 			_ = resp.Body.Close()
 			if status == http.StatusNotFound || status == http.StatusUnauthorized {
 				return nil, errTerminalSessionGone
+			}
+			if redirect := cpclient.Redirect(status); redirect != nil {
+				return nil, fmt.Errorf("dial terminal stream: %w", redirect)
 			}
 			return nil, fmt.Errorf("dial terminal stream: %w (server %d)", err, status)
 		}

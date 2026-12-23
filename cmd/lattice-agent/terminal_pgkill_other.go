@@ -10,9 +10,14 @@ func terminalSetPGID(cmd *exec.Cmd) {}
 // terminalKillProcessGroup kills the single shell process and reaps it; process
 // groups are unavailable on this platform.
 func terminalKillProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Kill()
+	terminalSignalKill(cmd)
 	_ = cmd.Wait()
+}
+
+// terminalSignalKill is terminalKillProcessGroup without the reaping, for a
+// caller that already has a goroutine in cmd.Wait.
+func terminalSignalKill(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 }

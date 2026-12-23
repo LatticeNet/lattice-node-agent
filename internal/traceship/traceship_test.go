@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,6 +298,26 @@ func TestFlushHoldsPositionAndResendsTheSameItems(t *testing.T) {
 	st = s.Stats()
 	if st.Pending != 0 || st.ShippedRecords != 2 || st.ShippedLines != 1 || st.LastError != "" {
 		t.Fatalf("stats after recovery: %+v", st)
+	}
+}
+
+func TestFlushFollowsNoRedirectAndKeepsTheBatch(t *testing.T) {
+	var hits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer target.Close()
+	server := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer server.Close()
+	s := New(Config{Server: server.URL, NodeID: "node-a", Token: "tok"})
+	s.AddLines(lines(1, 2))
+	err := s.Flush(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "307 Temporary Redirect") || !strings.Contains(err.Error(), "not followed") || strings.Contains(err.Error(), target.URL) {
+		t.Errorf("error = %v, want the status, that it was not followed, and no target", err)
+	}
+	if hits.Load() != 0 {
+		t.Error("the batch reached the redirect's target")
+	}
+	if got := s.Stats().Pending; got != 2 {
+		t.Errorf("pending = %d, want the two lines", got)
 	}
 }
 

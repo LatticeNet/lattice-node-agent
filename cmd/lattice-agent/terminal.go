@@ -105,9 +105,57 @@ func (m *terminalManager) startSession(ctx context.Context, session model.Termin
 	runner := &terminalRunner{cfg: m.config(), session: session}
 	go func() {
 		defer m.remove(session.ID)
-		runner.run(ctx)
+		if runner.cfg.frozen() {
+			_ = runner.postStatus(model.TerminalFailed, errNodeFrozen.Error())
+			return
+		}
+		sessionCtx, end := context.WithCancelCause(ctx)
+		defer end(nil)
+		go endWhenFrozen(sessionCtx, runner.cfg, end)
+		runner.run(sessionCtx)
 	}()
 	return true
+}
+
+// endWhenFrozen ends an open session once the node is frozen.
+func endWhenFrozen(ctx context.Context, cfg agentConfig, end context.CancelCauseFunc) {
+	t := time.NewTicker(freezeWatchInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if cfg.frozen() {
+				end(errNodeFrozen)
+				return
+			}
+		}
+	}
+}
+
+// killGroupWhenDone kills the shell's process group as soon as ctx ends,
+// whatever request to the server the session is waiting on. The returned
+// function ends the watch; it must run once, before the caller returns.
+func killGroupWhenDone(ctx context.Context, cmd *exec.Cmd) (release func()) {
+	killed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(killed)
+		terminalSignalKill(cmd)
+	})
+	return func() {
+		if !stop() {
+			<-killed
+		}
+	}
+}
+
+// frozenReason is the status message of a session the freeze ended, or "".
+func frozenReason(ctx context.Context) string {
+	if errors.Is(context.Cause(ctx), errNodeFrozen) {
+		return errNodeFrozen.Error()
+	}
+	return ""
 }
 
 func (m *terminalManager) poll(ctx context.Context) error {
@@ -173,7 +221,9 @@ func (r *terminalRunner) runPoll(ctx context.Context) {
 		_ = r.postStatus(model.TerminalFailed, fmt.Sprintf("shell not available: %v", err))
 		return
 	}
-	cmd := exec.CommandContext(ctx, shell) // #nosec G204 -- terminalShell allows five fixed shells, and only under -allow-terminal
+	// Not CommandContext, which would kill the shell alone when ctx ends;
+	// killGroupWhenDone kills its process group.
+	cmd := exec.Command(shell) // #nosec G204 -- terminalShell allows five fixed shells, and only under -allow-terminal
 	cmd.Env = terminalShellEnv(os.Environ(), r.session.ID, r.cfg.NodeID)
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(r.session.Cols), Rows: uint16(r.session.Rows)}) // #nosec G115 -- a window size; the kernel takes any 16 bits, so a wrap only mis-sizes this terminal
 	if err != nil {
@@ -181,6 +231,7 @@ func (r *terminalRunner) runPoll(ctx context.Context) {
 		return
 	}
 	defer ptmx.Close()
+	defer killGroupWhenDone(ctx, cmd)()
 	if err := r.postStatus(model.TerminalOpen, ""); err != nil {
 		log.Printf("terminal status post error: %v", err)
 	}
@@ -222,7 +273,6 @@ func (r *terminalRunner) runPoll(ctx context.Context) {
 	for !finished {
 		select {
 		case <-ctx.Done():
-			_ = ptmx.Close()
 			waitErr = ctx.Err()
 			finished = true
 		case waitErr = <-waitDone:
@@ -241,7 +291,10 @@ func (r *terminalRunner) runPoll(ctx context.Context) {
 		}
 	}
 	if !shellExited {
-		terminalKillProcessGroup(cmd)
+		if ctx.Err() == nil { // otherwise killGroupWhenDone has it
+			terminalSignalKill(cmd)
+		}
+		<-waitDone
 	}
 	_ = ptmx.Close()
 	<-readDone
@@ -249,7 +302,7 @@ func (r *terminalRunner) runPoll(ctx context.Context) {
 		_ = r.postStatus(model.TerminalClosed, waitErr.Error())
 		return
 	}
-	_ = r.postStatus(model.TerminalClosed, "")
+	_ = r.postStatus(model.TerminalClosed, frozenReason(ctx))
 }
 
 func (r *terminalRunner) pollInputs(ptmx *os.File) error {

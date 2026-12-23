@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/gorilla/websocket"
 )
@@ -23,7 +24,8 @@ const (
 
 // terminalControlDialer dials the control socket the way every other agent
 // request reaches the server: through HTTP_PROXY / HTTPS_PROXY / NO_PROXY
-// when the host sets them, as http.DefaultTransport does.
+// when the host sets them, as http.DefaultTransport does. A websocket.Dialer
+// follows no redirect.
 func terminalControlDialer() *websocket.Dialer {
 	return &websocket.Dialer{HandshakeTimeout: terminalControlDialTimeout, Proxy: http.ProxyFromEnvironment}
 }
@@ -82,6 +84,9 @@ func (m *terminalManager) runControlOnce(ctx context.Context) error {
 	conn, resp, err := dialer.DialContext(onceCtx, controlURL, header)
 	if err != nil {
 		if resp != nil {
+			if redirect := cpclient.Redirect(resp.StatusCode); redirect != nil {
+				return fmt.Errorf("terminal control stream: %w", redirect)
+			}
 			return fmt.Errorf("terminal control stream: server returned %s", resp.Status)
 		}
 		return err

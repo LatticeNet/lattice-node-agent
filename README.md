@@ -368,13 +368,69 @@ behavior through environment variables. `scripts/install.sh` persists most of
 these into `/opt/lattice/lattice-agent.env` (or the platform equivalent) so the
 service keeps the same behavior after restart.
 
-Three of the keys listed below are **not** persisted, as of 2026-08-19:
-`LATTICE_SINGBOX_META`, `LATTICE_SINGBOX_STATS_API`, and
-`LATTICE_PROXY_USAGE_SECRET_FILE` appear nowhere in `scripts/install.sh`, in
-neither the env heredoc nor the reconfigure preserve list. Set one of them and
-the agent honors it for the current process only; the next install or service
-restart drops it silently. Until the installer is fixed, write those three into
-the env file by hand after install, and re-apply them after any reconfigure.
+A later run keeps every `LATTICE_*` setting it finds in the existing install,
+also one it does not know, such as `LATTICE_REPORT_FACTS`,
+`LATTICE_DISABLE_COLLECTORS`, `LATTICE_CERT_TARGETS`, `LATTICE_SINGBOX_META` or
+`LATTICE_SINGBOX_STATS_API`. To set one of those, write it into the env file by
+hand (on macOS into the `EnvironmentVariables` of
+`/Library/LaunchDaemons/net.lattice.agent.plist`, which launchd reads and which
+wins over the env file on a later run) and restart the agent. launchd reads a
+changed plist only after `launchctl bootout system <plist>` and
+`launchctl bootstrap system <plist>`; `--restart` does not reload it. A value
+given to the installer wins over the existing one, and the default comes last.
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, in capitals or small letters, are
+kept as well; those in the shell that runs the installer serve its download and
+are not written. Any other variable, unit line or program argument is not kept,
+and the installer names it, without its value, before it changes the install.
+That holds for the state and transaction directories too
+(`LATTICE_LOG_STATE_DIR`, `LATTICE_LINECHAIN_TXN_DIR`) and for `LATTICE_HOME`.
+A variable that is empty in the installer's environment counts as not given.
+Give a setting the installer does not know, such as `LATTICE_REPORT_FACTS`,
+only when you run it as root: the restart through `sudo` does not hand it over.
+
+An empty setting stays empty, and line endings of another system are removed.
+The installer refuses the following before it changes or downloads anything:
+
+- a value with a line break in it, naming the setting and not its value;
+- on macOS, a node ID or token that differs between the plist and the env file,
+  unless the run gives both `LATTICE_NODE_ID` and `LATTICE_NODE_TOKEN`;
+- a `LATTICE_LEVEL` it finds but cannot read for certain, such as one with an
+  escape or in a second env file. Set the level in the env file only.
+
+On systemd the settings in `Environment=` lines of the unit and its drop-ins are
+kept as well; the env file counts before them. When no level is found anywhere,
+none is written, and the agent runs as an open one.
+
+Owners, modes and directories change only after the new binary is verified. A
+line the installer cannot read is named in a warning. On systemd it reads the
+env file as systemd does.
+
+The new binary, env file and unit or plist are written beside their places
+(`*.lattice-new`) and compared with what they should be before the service
+stops, so a full disk leaves the running install as it is. When the service
+then does not start, or does not keep one and the same process for 30 seconds,
+the installer puts the old files back, starts them and ends with an error. After
+an install that ends well the old files stay as `*.lattice-old`, with their
+modes, until the next such install; the output names them, and `--uninstall`
+removes them. A closed terminal or pipe
+stops neither the change nor the way back.
+
+Only one installer changes an install at a time. A second one ends with a
+message, and so does one that finds the settings changed since it read them. The
+lock, `.lattice-install.lock` in `LATTICE_HOME`, is taken over when its process
+is gone.
+
+During the change each installed file keeps a second name, `*.lattice-swap`,
+and the new one is renamed over it, so a run that is cut off at any point leaves
+complete files and an agent that starts. The next run says so, renames those
+second names to `*.lattice-old` and goes on with what is installed. A binary, env
+file or unit that is missing is first put back from such a copy. Settings from
+`*.lattice-old` come back only when their level is `private` or the one this run
+was given, because the ones that are gone may have been stricter. An installed
+agent without its settings is refused, unless the run gives `LATTICE_LEVEL`.
+
+`LATTICE_HOME` (default `/opt/lattice`) belongs to root with mode 0750 after
+every run, unless `LATTICE_AGENT_RUN_USER` is set.
 
 The full list:
 
@@ -390,6 +446,42 @@ missing checksum manifest aborts the install before the binary is written.
   installer creates a private `task-outbox` leaf beneath that base and
   preserves it across reconfiguration; otherwise journals share
   `LATTICE_LOG_STATE_DIR`.
+- `LATTICE_LEVEL=open|observe|private` is the node's own level, `open` when
+  unset. The agent refuses to start on any other value. A level only takes
+  away: it wins over every other setting here and over everything the server
+  sends, and changing it needs an agent restart.
+  - `observe` reports as an open node does and takes no orders: no tasks,
+    terminal, log tailing, update prefetch, beacon responder, trace collection,
+    server-set debug mode, IP discovery script (a local one included),
+    server-chosen IP resolvers or pushed fallbacks. Checks still run.
+  - `private` sends a hello and a heartbeat every five minutes with the agent
+    version and the OS family, and calls no other endpoint. The only names it
+    looks up are those of its servers, so WireGuard peers with a DNS name are
+    not re-resolved. The agent is updated by hand.
+
+  Hello and heartbeat carry `level` and, for the last two, `withheld`: the
+  sorted names of what the level leaves out.
+
+  On every level the requests to the control plane go through the proxy that
+  `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` name in the agent's environment.
+  None of them follows a redirect: a 3xx answer is an error, and the agent
+  tries its next server.
+- A file named `freeze` freezes the node by hand: `touch` it to freeze and
+  remove it to lift, both without a restart. Two paths count, and a file at
+  either freezes the node: `freeze` in `LATTICE_HOME`
+  (`/opt/lattice/freeze` when the agent's environment does not set it), and
+  `freeze` in the directory of the running binary. On Linux, where the binary
+  is started through a symlink, that is the directory of the link's target.
+  Any file of that name counts, an executable one and a link that leads
+  nowhere included; only a directory does not. The agent's log names what it
+  found, and the other one when the first is removed.
+  While a file exists the agent starts no task, IP discovery script or
+  terminal, and closes open terminals within about a second. It goes on
+  reporting, and hello and heartbeat carry `frozen`. A task that is already
+  running finishes, a process somebody detached from a terminal goes on, and
+  revert timers and services on the node are not touched. The file's content
+  does not matter; if the agent cannot look for it, the node counts as frozen
+  and the agent says so in its log.
 - `LATTICE_NO_EXEC=1` is the hard kill switch and overrides execution/terminal
   enablement.
 - `LATTICE_NO_BEACON=1` (`-no-beacon`) is the node veto on the measurement
@@ -403,6 +495,13 @@ missing checksum manifest aborts the install before the binary is written.
   and reports `refused`. The update still runs through its task, which
   downloads the binary itself. The variable fails closed like
   `LATTICE_NO_BEACON`.
+- `LATTICE_FALLBACK_SERVERS` lists the node's own fallback control planes,
+  tried in order when `LATTICE_SERVER` stops answering.
+  `LATTICE_ACCEPT_PUSHED_FALLBACKS=1` also accepts the list the server sends:
+  the agent stores it in `fallback-servers.json` in its state directory, uses
+  it across restarts, and forgets it when the server sends an empty one.
+  Without the variable the server's list is ignored. A stored one stays where
+  it is, unread and unchanged, and the agent's log names it once at start.
 - `LATTICE_AGENT_RUN_USER` / `LATTICE_AGENT_RUN_GROUP` configure an optional
   non-root systemd service identity during install or reconfigure.
 - `LATTICE_AGENT_ALLOW_TERMINAL=1` enables audited browser terminal sessions.

@@ -44,6 +44,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-sdk/model"
 )
 
@@ -99,8 +100,6 @@ var (
 	approvalIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	versionRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+:-]{0,63}$`)
 	digestRe     = regexp.MustCompile(`^[a-f0-9]{64}$`)
-
-	errRedirect = errors.New("the server answered with a redirect, which prefetch never follows")
 )
 
 // The wire types are lattice-sdk's: the config pull's agent_update block
@@ -281,10 +280,9 @@ func New(opts Options) *Prefetcher {
 		server: opts.Server,
 		nodeID: opts.NodeID,
 		client: &http.Client{
-			Transport: transport,
 			// The node credential goes to the enrolled server and nowhere
-			// else, so no redirect is ever followed: the 3xx is the answer.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			// else, so no redirect is ever followed.
+			Transport: cpclient.RefuseRedirects(transport),
 		},
 	}
 }
@@ -659,6 +657,10 @@ func (p *Prefetcher) download(ctx context.Context, f *os.File, t model.AgentUpda
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
+		var redirect *cpclient.RedirectError
+		if errors.As(err, &redirect) {
+			return have, redirect
+		}
 		return have, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -671,8 +673,6 @@ func (p *Prefetcher) download(ctx context.Context, f *os.File, t model.AgentUpda
 		if err != nil || start != have || total != t.Size {
 			return have, fmt.Errorf("the server answered range %q for a download of %d of %d bytes", boundReason(resp.Header.Get("Content-Range"), 80), have, t.Size)
 		}
-	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		return have, errRedirect
 	default:
 		return have, fmt.Errorf("the server answered %d", resp.StatusCode)
 	}

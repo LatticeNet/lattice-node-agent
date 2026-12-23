@@ -30,6 +30,11 @@ func TestMain(m *testing.M) {
 	if taskexec.MaybeRunChildShim(os.Args) {
 		os.Exit(0)
 	}
+	// startAgentProcess runs this test binary as the agent itself.
+	if os.Getenv(agentProcessEnv) == "1" {
+		main()
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 
