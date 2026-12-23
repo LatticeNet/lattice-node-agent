@@ -13,6 +13,7 @@ set -eu
 # What this run was given is kept apart from the defaults: a setting of the
 # existing install comes between the two (load_existing_config).
 given_home="${LATTICE_HOME:-}"
+given_level="${LATTICE_LEVEL:-}"
 LATTICE_HOME="${LATTICE_HOME:-/opt/lattice}"
 repo="${LATTICE_AGENT_REPO:-LatticeNet/lattice-node-agent}"
 version="${LATTICE_AGENT_VERSION:-latest}"
@@ -431,13 +432,68 @@ load_plist_settings() {
   not_kept "$plist_path" "$(plist_others "$plist_path" "$carried_keys")"
 }
 
+# env_lines FILE prints an env file so that the shell reads what the agent got.
+env_lines() {
+  if [ "$os" = "linux" ] && have systemctl && [ -d /run/systemd/system ]; then
+    awk '{ sub(/\r$/, ""); print }' "$1" | as_systemd
+  else
+    awk '{ sub(/\r$/, ""); print }' "$1"
+  fi
+}
+
+# level_in FILE prints the level an env file or plist sets, open when it sets
+# none and unknown when its line cannot be read.
+level_in() {
+  case "$1" in
+    "$plist_path"*) level_text="$(plist_settings "$1")" || level_text="" ;;
+    *) level_text="$(env_lines "$1")" || level_text="" ;;
+  esac
+  found="$(setting_in "$level_text" LATTICE_LEVEL)"
+  found="${found#=}"
+  found="${found%.}"
+  if [ -n "$found" ]; then echo "$found"; elif grep -q "LATTICE_LEVEL.*[a-z]" "$1"; then echo unknown; else echo open; fi
+}
+
+# restore_missing PLACE [LEVEL] puts back a file that is missing or empty.
+# PLACE.lattice-swap is the installed file of a run that was cut off.
+# PLACE.lattice-old is one install older, so the settings in it may allow more
+# than the ones that are gone: with LEVEL it comes back only when it has that
+# level or is private.
+restore_missing() {
+  if [ "$action" != "install" ] || [ -s "$1" ]; then return 0; fi
+  from="$1.lattice-swap"
+  if [ ! -s "$from" ]; then
+    from="$1.lattice-old"
+    [ -s "$from" ] || return 0
+    if [ "$#" -gt 1 ]; then
+      old_level="$(level_in "$from")"
+      case "$old_level" in
+        private|"$2") ;;
+        *) log "warning: $1 is missing, and $from is not put back: it is from the install before, with the level $old_level"; return 0 ;;
+      esac
+    fi
+  fi
+  { link_or_copy "$from" "$1.lattice-put" && rename_over "$1.lattice-put" "$1"; } || die "$1 is missing and $from cannot be put back"
+  log "$1 was missing; put back $from"
+}
+
+# link_or_copy FILE NAME gives FILE a second name, or makes a complete copy with
+# its owner and mode where the file system has no hard links.
+link_or_copy() {
+  rm -f "$2" || return 1
+  if [ ! -L "$1" ] && ln "$1" "$2" 2>/dev/null; then return 0; fi
+  cp -pPR "$1" "$2" || return 1
+  [ -L "$1" ] || cmp -s "$1" "$2"
+}
+
+# rename_over FILE PLACE. When both are names of one file, rename(2) leaves both.
+rename_over() { mv -f "$1" "$2" && rm -f "$1"; }
+
 # load_env_settings FILE carries the settings of an env file that the plist
 # does not have. On Linux and FreeBSD there is no plist and it has them all.
 load_env_settings() {
-  env_text="$(awk '{ sub(/\r$/, ""); print }' "$1")" || die "cannot read $1"
-  if [ "$os" = "linux" ] && have systemctl && [ -d /run/systemd/system ]; then
-    env_text="$(printf '%s\n' "$env_text" | as_systemd)" || die "cannot read $1"
-  fi
+  env_text="$(env_lines "$1")" || die "cannot read $1"
+  loaded_env="$1"
   log "loading existing credentials/config -> $1"
   differs=""
   for key in LATTICE_NODE_ID LATTICE_NODE_TOKEN; do
@@ -483,10 +539,16 @@ adopt_home() {
 # load_existing_config settles every setting: a value given to this run, then
 # the one of the existing install, then the default. A variable that is empty
 # in this run counts as not given.
+loaded_env=""
 load_existing_config() {
-  [ "$action" != "install" ] || load_plist_settings
+  if [ "$os" = "darwin" ]; then
+    [ ! -s "$plist_path.lattice-swap" ] || restore_missing "$plist_path"
+    [ "$action" != "install" ] || load_plist_settings
+  fi
   adopt_home
   [ -n "$env_path" ] || env_path="$LATTICE_HOME/lattice-agent.env"
+  # With a plist the settings are known, and the env file is written from them.
+  if [ ! -f "$plist_path" ] || [ "$os" != "darwin" ] || [ -s "$env_path.lattice-swap" ]; then restore_missing "$env_path" "$given_level"; fi
   for candidate in "$env_path" "$LATTICE_HOME/lattice-agent.env" "/opt/lattice/node-agent/agent.env" "/etc/lattice/agent.env"; do
     [ -f "$candidate" ] || continue
     load_env_settings "$candidate"
@@ -498,6 +560,8 @@ load_existing_config() {
   fi
   adopt_home
   [ -n "$bin_path" ] || bin_path="$LATTICE_HOME/lattice-agent"
+  restore_missing "$bin_path"
+  if [ "$os" = "darwin" ] && [ -n "$loaded_env" ]; then restore_missing "$plist_path" "${given_level:-$(level_in "$loaded_env")}"; fi
 
   existing_node_id="${carried_LATTICE_NODE_ID:-}"
   existing_token="${carried_LATTICE_NODE_TOKEN:-}"
@@ -559,6 +623,9 @@ effective_value() {
   esac
 }
 
+if [ "$os" = "linux" ] && { [ -n "${LATTICE_AGENT_SERVICE:-}" ] || [ ! -f /etc/systemd/system/lattice-node-agent.service ]; }; then
+  restore_missing "$unit_path"
+fi
 detect_systemd_install
 unit_path="${LATTICE_AGENT_UNIT:-/etc/systemd/system/${service_name}.service}"
 openrc_path="/etc/init.d/${service_name}"
@@ -885,6 +952,23 @@ if [ "$action" = "uninstall" ]; then
 fi
 
 # ---- install: validate enrollment inputs -----------------------------------
+kind="$(svc_kind)"
+case "$kind" in
+  systemd) service_file="$unit_path" ;;
+  openrc)  service_file="$openrc_path" ;;
+  procd)   service_file="$procd_path" ;;
+  launchd) service_file="$plist_path" ;;
+  *)       service_file="" ;;
+esac
+case "$kind" in openrc|procd) restore_missing "$service_file" ;; esac
+# An agent without its settings may have been a private one. A unit that names
+# the env file as optional ran without it.
+if [ -z "$given_level" ]; then
+  settings_gone=""
+  if [ "$kind" != launchd ] && [ ! -f "$env_path" ] && [ -f "$service_file" ] && grep -F "$env_path" "$service_file" | grep -Fvq "=-$env_path"; then settings_gone=1; fi
+  if [ -z "$loaded_env$carried_keys" ] && { [ -e "$bin_path" ] || [ -f "$service_file" ]; }; then settings_gone=1; fi
+  [ -z "$settings_gone" ] || die "an agent is installed here but its settings are gone: $env_path is missing, so its level is not known. Put the file back, or give this run LATTICE_LEVEL together with LATTICE_SERVER, LATTICE_NODE_ID and LATTICE_NODE_TOKEN"
+fi
 if [ -z "$server" ] || [ -z "$node_id" ] || [ -z "$token" ]; then
   die "set LATTICE_SERVER, LATTICE_NODE_ID, and LATTICE_NODE_TOKEN (copy the enroll command from the dashboard)"
 fi
@@ -1074,7 +1158,6 @@ elif have shasum;   then sha256_file() { shasum -a 256 "$1" | awk '{ print $1 }'
 elif have sha256;   then sha256_file() { sha256 -q "$1"; }
 else die "need sha256sum, shasum, or sha256 to verify release checksums"; fi
 
-kind="$(svc_kind)"
 if [ -n "$run_user" ] && [ "$kind" != "systemd" ]; then
   die "LATTICE_AGENT_RUN_USER is supported only for systemd installs"
 fi
@@ -1083,13 +1166,6 @@ if [ -n "$run_user" ]; then
   # As prepare_service_identity settles it; the unit names it before that runs.
   [ -n "$run_group" ] || run_group="$(id -gn "$run_user" 2>/dev/null || printf '%s' "$run_user")"
 fi
-case "$kind" in
-  systemd) service_file="$unit_path" ;;
-  openrc)  service_file="$openrc_path" ;;
-  procd)   service_file="$procd_path" ;;
-  launchd) service_file="$plist_path" ;;
-  *)       service_file="" ;;
-esac
 check_target LATTICE_AGENT_BIN "$bin_path"
 check_target LATTICE_AGENT_ENV "$env_path"
 [ -z "$service_file" ] || check_target "the service file" "$service_file"
@@ -1097,11 +1173,23 @@ check_target LATTICE_AGENT_ENV "$env_path"
 # ---- download + verify + install binary ------------------------------------
 tmp_dir="$(mktemp -d)"
 keepalive_dropin=""
+swapping=0
+drop_staged() {
+  rm -f "$2.lattice-new"
+  [ "$swapping" = 1 ] || rm -f "$2.lattice-swap"
+}
 cleanup_install() {
   rm -rf "$tmp_dir"
-  rm -f "$bin_path.lattice-new" "$env_path.lattice-new"
-  [ -z "$service_file" ] || rm -f "$service_file.lattice-new"
-  [ -z "$keepalive_dropin" ] || rm -f "$keepalive_dropin.lattice-new"
+  each_file drop_staged
+}
+# each_file FUNCTION calls it with the name and place of every file.
+each_file() {
+  each_rc=0
+  "$1" binary "$bin_path" || each_rc=1
+  "$1" env "$env_path" || each_rc=1
+  [ -z "$service_file" ] || "$1" service "$service_file" || each_rc=1
+  [ -z "$keepalive_dropin" ] || "$1" dropin "$keepalive_dropin" || each_rc=1
+  return "$each_rc"
 }
 trap cleanup_install EXIT
 trap 'exit 129' HUP
@@ -1438,6 +1526,14 @@ if [ ! -d "$LATTICE_HOME" ]; then
   log "creating $LATTICE_HOME ..."
   mkdir -p "$LATTICE_HOME" || die "cannot create $LATTICE_HOME (insufficient permissions?)"
 fi
+# A swap that was cut off left PLACE.lattice-swap. What is installed is complete
+# all the same, because files are only ever renamed over each other.
+cut_off=""
+keep_cut_off() {
+  if [ -e "$2.lattice-swap" ] || [ -L "$2.lattice-swap" ]; then cut_off="$cut_off $2.lattice-old"; rename_over "$2.lattice-swap" "$2.lattice-old"; fi
+}
+each_file keep_cut_off || die "cannot rename the files an earlier run left (*.lattice-swap); the running install is unchanged"
+[ -z "$cut_off" ] || log "an earlier run was cut off while it changed the files. The installed ones are complete and are the old version of this run; those before them are now:$cut_off"
 stage_file "$tmp_dir/$artifact" "$bin_path" 0755
 stage_file "$new_env" "$env_path" 0600
 if [ -z "$run_user" ]; then
@@ -1458,38 +1554,36 @@ prepare_directories
   die "the new files changed after they were written; the running install is unchanged"
 
 # ---- swap ------------------------------------------------------------------
-# put_in_place and put_back only rename, so they need no space. moved holds
-# the names whose old file is already set aside, or never was there.
-moved=""
+# The installed files get a second name, PLACE.lattice-swap, and the new ones
+# are renamed over them, so that PLACE is a complete file at every moment.
+# fresh holds the names of the files that were not installed before.
+fresh=""
 had_old=0
-put_in_place() {
-  rm -f "$2.lattice-old" || return 1
-  if [ -e "$2" ] || [ -L "$2" ]; then
-    mv -f "$2" "$2.lattice-old" || return 1
-    case "$1" in binary|service) had_old=1 ;; esac
+keep_installed() {
+  if [ ! -e "$2" ] && [ ! -L "$2" ]; then
+    fresh="$fresh $1"
+    return 0
   fi
-  moved="$moved $1"
-  [ ! -e "$2.lattice-new" ] || mv -f "$2.lattice-new" "$2" || return 1
+  case "$1" in binary|service) had_old=1 ;; esac
+  link_or_copy "$2" "$2.lattice-swap"
+}
+put_in_place() {
+  if [ -e "$2.lattice-new" ]; then mv -f "$2.lattice-new" "$2"; return; fi
+  [ "$1" = dropin ] && rm -f "$2" # the new binary has no use for it
 }
 put_back() {
-  case " $moved " in *" $1 "*) ;; *) return 0 ;; esac
-  if [ -e "$2.lattice-old" ] || [ -L "$2.lattice-old" ]; then mv -f "$2.lattice-old" "$2"; else rm -f "$2"; fi
+  case " $fresh " in *" $1 "*) rm -f "$2"; return ;; esac
+  rename_over "$2.lattice-swap" "$2"
 }
-drop_old() { rm -f "$2.lattice-old"; }
-# each_file FUNCTION calls it with the name and place of every file.
-each_file() {
-  each_rc=0
-  "$1" binary "$bin_path" || each_rc=1
-  "$1" env "$env_path" || each_rc=1
-  [ -z "$service_file" ] || "$1" service "$service_file" || each_rc=1
-  [ -z "$keepalive_dropin" ] || "$1" dropin "$keepalive_dropin" || each_rc=1
-  return "$each_rc"
-}
+drop_old() { rm -f "$2.lattice-swap"; }
 
 # From here to the end the run goes on without its terminal or a reader of its
 # output. The commands it starts ignore the same signals.
 trap '' HUP INT TERM PIPE
+each_file keep_installed || die "cannot keep the installed files as *.lattice-swap (is the disk full?); the running install is unchanged"
+sync || :
 log "stopping the service and moving the new files in place ..."
+swapping=1
 svc_stop
 if ! each_file put_in_place; then
   start_failed="the new files could not be moved in place"
@@ -1504,7 +1598,7 @@ fi
 if [ -n "$start_failed" ]; then
   log "$start_failed; putting the previous install back ..."
   svc_stop
-  each_file put_back || die "$start_failed, and the previous files could not all be put back; they end in .lattice-old"
+  each_file put_back || die "$start_failed, and the previous files could not all be put back; they end in .lattice-swap"
   if svc_start; then die "$start_failed; the previous install is back and running"; fi
   die "$start_failed; the previous install is back but did not start either"
 fi

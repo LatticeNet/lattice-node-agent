@@ -406,6 +406,15 @@ then does not start, or is not up after three seconds, the installer puts the
 old files back, starts them and ends with an error. A closed terminal or pipe
 stops neither the change nor the way back.
 
+During the change each installed file keeps a second name, `*.lattice-swap`,
+and the new one is renamed over it, so a run that is cut off at any point leaves
+complete files and an agent that starts. The next run says so, renames those
+second names to `*.lattice-old` and goes on with what is installed. A binary, env
+file or unit that is missing is first put back from such a copy. Settings from
+`*.lattice-old` come back only when their level is `private` or the one this run
+was given, because the ones that are gone may have been stricter. An installed
+agent without its settings is refused, unless the run gives `LATTICE_LEVEL`.
+
 `LATTICE_HOME` (default `/opt/lattice`) belongs to root with mode 0750 after
 every run, unless `LATTICE_AGENT_RUN_USER` is set.
 

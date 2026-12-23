@@ -1472,10 +1472,10 @@ if grep -Fq "not kept" "$KEEP_TMP/unit/install.log"; then keep_fail unit "an ins
 # start that fails puts the old ones back and starts them.
 # old_install NAME: a running install whose files are saved in NAME.was.
 old_install() {
-  keep_env "$1" "LATTICE_NOTE='old'"
+  keep_env "$1" "LATTICE_NOTE='old'" "LATTICE_LEVEL='${OLD_LEVEL:-open}'"
   printf 'old agent\n' >"$KEEP_TMP/$1/lattice-agent"
   if [ "$keep_path" = "$KEEP_MAC_BIN" ]; then
-    keep_plist "$1" LATTICE_NOTE old
+    keep_plist "$1" LATTICE_NOTE old LATTICE_LEVEL "${OLD_LEVEL:-open}"
   else
     printf '[Service]\nExecStart=%s/lattice-agent\n' "$KEEP_TMP/$1" >"$KEEP_TMP/$1/agent.service"
     cp "$KEEP_TMP/$1/agent.service" "$KEEP_TMP/$1.was/"
@@ -1488,10 +1488,45 @@ expect_old_files() {
   done
   expect_no_leftovers "$1"
 }
+# expect_boots NAME MANAGER: after a restart of the host the service manager
+# finds a service file, a complete binary and the settings of the node.
+expect_boots() {
+  case "$(cat "$KEEP_TMP/$1/lattice-agent" 2>/dev/null)" in "old agent"|"fake lattice agent") ;; *) keep_fail "$1" "$3: no complete binary" ;; esac
+  if [ "$2" = mac ]; then
+    grep -Fq "</plist>" "$KEEP_TMP/$1/agent.plist" 2>/dev/null || keep_fail "$1" "$3: no complete plist"
+    grep -Fq private "$KEEP_TMP/$1/agent.plist" || keep_fail "$1" "$3: the plist has another level"
+  else
+    grep -q '^ExecStart=.*/lattice-agent' "$KEEP_TMP/$1/agent.service" 2>/dev/null || keep_fail "$1" "$3: no complete unit"
+  fi
+  [ "$(env_setting "$KEEP_TMP/$1/lattice-agent.env" LATTICE_LEVEL)" = private ] || keep_fail "$1" "$3: no env file with the level"
+  [ "$(env_setting "$KEEP_TMP/$1/lattice-agent.env" LATTICE_NODE_TOKEN)" = node-token-keep ] || keep_fail "$1" "$3: no env file with the token"
+}
+# expect_known_good NAME WHEN: the binary that ran before is still there.
+expect_known_good() {
+  grep -Fqx "old agent" "$KEEP_TMP/$1/lattice-agent" "$KEEP_TMP/$1"/lattice-agent.lattice-* 2>/dev/null || keep_fail "$1" "$2: the binary that ran before is gone"
+}
 expect_no_leftovers() {
   if ls -A "$KEEP_TMP/$1" | grep -q lattice-new; then keep_fail "$1" "a new file was left behind"; fi
-  if ls -A "$KEEP_TMP/$1" | grep -q lattice-old; then keep_fail "$1" "an old file was left behind"; fi
+  if ls -A "$KEEP_TMP/$1" | grep -q -e lattice-swap -e lattice-put; then keep_fail "$1" "a file of the swap was left behind"; fi
 }
+# mv and ln that kill the installer after change number KILL_AT.
+KILL_BIN="$KEEP_TMP/kill-bin"
+NO_LINK_BIN="$KEEP_TMP/no-link-bin"
+SYNC_BIN="$KEEP_TMP/sync-bin"
+mkdir -p "$KILL_BIN" "$NO_LINK_BIN" "$SYNC_BIN"
+cat >"$KILL_BIN/mv" <<'SH'
+#!/usr/bin/env sh
+"/bin/${0##*/}" "$@"
+rc=$?
+echo x >>"$KILL_COUNT"
+if [ "$(wc -l <"$KILL_COUNT" | tr -d ' ')" = "$KILL_AT" ]; then : >"$KILL_COUNT.killed"; kill -9 "$PPID"; fi
+exit "$rc"
+SH
+chmod +x "$KILL_BIN/mv"
+cp "$KILL_BIN/mv" "$KILL_BIN/ln"
+printf '#!/usr/bin/env sh\nexit 1\n' >"$NO_LINK_BIN/ln"
+printf '#!/usr/bin/env sh\necho sync >>"$SVC_CALLS"\n' >"$SYNC_BIN/sync"
+chmod +x "$NO_LINK_BIN/ln" "$SYNC_BIN/sync"
 # run_gone NAME BIN HOW [VAR=value ...]: a run whose output nobody reads from
 # the moment the service stops. Its exit status is in gone_rc.
 NEW_GROUP="$KEEP_TMP/new-group"
@@ -1557,6 +1592,71 @@ for manager in mac systemd; do
     [ -f "$KEEP_TMP/$name-good.svc" ] || keep_fail "$name-good" "the new service was not started"
     expect_no_leftovers "$name-good"
   done
+  # Killed after each change of a file, the install is one that starts. The next
+  # run goes on from it, and the binary that ran before outlives a second bad one.
+  OLD_LEVEL=private
+  kills=0
+  while :; do
+    kills=$((kills + 1))
+    [ "$kills" -lt 40 ] || keep_fail "$name" "the installer never ends"
+    name="kill-$manager-$kills"
+    old_install "$name"
+    if run_keep "$name" "$KILL_BIN:$keep_path" KILL_AT="$kills" KILL_COUNT="$KEEP_TMP/$name.count"; then break; fi
+    [ -e "$KEEP_TMP/$name.count.killed" ] || keep_fail "$name" "it failed before it was killed"
+    expect_boots "$name" "$manager" "killed after change $kills"
+    expect_known_good "$name" "killed after change $kills"
+    cp -Rp "$KEEP_TMP/$name" "$KEEP_TMP/$name-bad"
+    if run_keep "$name-bad" "$keep_path" SVC_HOW=start SVC_FAILS=always; then keep_fail "$name-bad" "a failed start is reported as an install"; fi
+    expect_boots "$name-bad" "$manager" "after a second run that failed"
+    expect_known_good "$name-bad" "after a second run that failed"
+    run_keep "$name" "$keep_path" || keep_fail "$name" "the run after the interrupted one failed"
+    expect_boots "$name" "$manager" "after a second run"
+    cmp -s "$KEEP_TMP/$name/lattice-agent" "$FIX/good" || keep_fail "$name" "the new binary is not in place"
+    expect_no_leftovers "$name"
+    rm -rf "$KEEP_TMP/$name" "$KEEP_TMP/$name-bad"
+  done
+  [ "$kills" -gt 6 ] || keep_fail "$name" "only $kills changes were interrupted"
+  # A file system without hard links gets copies.
+  name="no-links-$manager"
+  old_install "$name"
+  if run_keep "$name" "$NO_LINK_BIN:$keep_path" SVC_HOW=start SVC_FAILS="$KEEP_TMP/$name/lattice-agent"; then keep_fail "$name" "a failed start is reported as an install"; fi
+  expect_old_files "$name"
+  # The disk is asked to write before the service stops.
+  name="sync-$manager"
+  old_install "$name"
+  run_keep "$name" "$SYNC_BIN:$keep_path" || keep_fail "$name" "install failed"
+  [ "$(grep -n '^sync' "$KEEP_TMP/$name/svc.calls" | cut -d: -f1 | sed -n 1p)" -lt "$(grep -n "^$stop" "$KEEP_TMP/$name/svc.calls" | cut -d: -f1 | sed -n 1p)" ] || keep_fail "$name" "no sync before the service stops"
+
+  # Files that are missing come back from the copies of an earlier run.
+  for file in lattice-agent lattice-agent.env "$unit"; do
+    for suffix in swap old; do
+      name="lost-$manager-$file-$suffix"
+      old_install "$name"
+      mv "$KEEP_TMP/$name/$file" "$KEEP_TMP/$name/$file.lattice-$suffix"
+      if run_keep "$name" "$keep_path" SVC_HOW=start SVC_FAILS=always; then keep_fail "$name" "a failed start is reported as an install"; fi
+      for was in "$KEEP_TMP/$name.was"/*; do
+        if [ "$manager/$file/$suffix/${was##*/}" = mac/lattice-agent.env/old/lattice-agent.env ]; then continue; fi # launchd has the plist
+        cmp -s "$was" "$KEEP_TMP/$name/${was##*/}" || keep_fail "$name" "${was##*/} did not come back"
+      done
+    done
+  done
+  unset OLD_LEVEL
+  # A node whose settings are gone is not taken for an open one.
+  name="no-env-$manager"
+  old_install "$name"
+  rm "$KEEP_TMP/$name/lattice-agent.env" "$KEEP_TMP/$name.was/lattice-agent.env"
+  [ "$manager" != mac ] || rm "$KEEP_TMP/$name/agent.plist" "$KEEP_TMP/$name.was/agent.plist"
+  if run_keep "$name" "$keep_path"; then keep_fail "$name" "a node without settings was installed"; fi
+  expect_untouched "$name" "its level is not known"
+  if run_keep "$name" "$keep_path" LATTICE_SERVER=https://lattice.example.com LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-keep; then keep_fail "$name" "the level was not asked for"; fi
+  expect_untouched "$name" "its level is not known"
+  # A copy that is one install older does not say it either.
+  printf "LATTICE_LEVEL='open'\n" >"$KEEP_TMP/$name/lattice-agent.env.lattice-old"
+  if run_keep "$name" "$keep_path" LATTICE_SERVER=https://lattice.example.com LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-keep; then keep_fail "$name" "an older level was taken"; fi
+  expect_untouched "$name" "its level is not known"
+  run_keep "$name" "$keep_path" LATTICE_LEVEL=private LATTICE_SERVER=https://lattice.example.com LATTICE_NODE_ID=node-keep LATTICE_NODE_TOKEN=token-keep || keep_fail "$name" "a given level does not settle it"
+  expect_setting "$name" LATTICE_LEVEL private
+
   old_install "dead-$manager"
   if run_keep "dead-$manager" "$keep_path" SVC_HOW=start SVC_FAILS=always; then keep_fail "dead-$manager" "a failed start is reported as an install"; fi
   expect_old_files "dead-$manager"
