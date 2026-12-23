@@ -1009,13 +1009,17 @@ case "$1" in
       : >"$SVC_PAUSE.reached"
       wait_until [ ! -e "$SVC_PAUSE" ]
     fi
+    # launchd lets go of a service some seconds after bootout returned.
+    [ "$1" != bootout ] || echo "$((clock + 5))" >"$SVC_STATE.leaving"
     rm -f "$SVC_STATE" ;;
   enable|bootstrap|load)
+    [ "$clock" -ge "$(cat "$SVC_STATE.leaving" 2>/dev/null || echo 0)" ] || { echo "the old service is still there" >&2; exit 5; }
     [ "$bad" != start ] || { echo "the fake service does not start" >&2; exit 1; }
     [ -f "$SVC_STATE" ] || echo "$clock" >"$SVC_STATE" ;;
   is-active) [ "$pid" != 0 ] || exit 3 ;;
   show) echo "MainPID=$pid" ;;
   print)
+    if [ "$clock" -lt "$(cat "$SVC_STATE.leaving" 2>/dev/null || echo 0)" ]; then exit 0; fi
     [ -f "$SVC_STATE" ] || exit 113
     if [ "$pid" = 0 ]; then printf '\tstate = spawn scheduled\n'; else printf '\tstate = running\n\tpid = %s\n' "$pid"; fi ;;
 esac
@@ -1642,7 +1646,11 @@ expect_no_leftovers() {
 KILL_BIN="$KEEP_TMP/kill-bin"
 NO_LINK_BIN="$KEEP_TMP/no-link-bin"
 SYNC_BIN="$KEEP_TMP/sync-bin"
-mkdir -p "$KILL_BIN" "$NO_LINK_BIN" "$SYNC_BIN"
+SPOIL_BIN="$KEEP_TMP/spoil-bin"
+mkdir -p "$KILL_BIN" "$NO_LINK_BIN" "$SYNC_BIN" "$SPOIL_BIN"
+# The owner of the home is set after the new files are written.
+printf '#!/usr/bin/env sh\ncase "$2" in "$LATTICE_HOME") : >"$SPOIL" ;; esac\n' >"$SPOIL_BIN/chown"
+chmod +x "$SPOIL_BIN/chown"
 cat >"$KILL_BIN/mv" <<'SH'
 #!/usr/bin/env sh
 "/bin/${0##*/}" "$@"
@@ -1778,6 +1786,15 @@ for manager in mac systemd; do
   old_install "$name"
   if run_keep "$name" "$NO_LINK_BIN:$keep_path" SVC_HOW=start SVC_FAILS="$KEEP_TMP/$name/lattice-agent"; then keep_fail "$name" "a failed start is reported as an install"; fi
   expect_old_files "$name"
+  for was in lattice-agent lattice-agent.env "$unit"; do expect_mode "$name" "$was" "$(mode_of "$KEEP_TMP/$name.was/$was")"; done
+  # A new file that changes after it was checked ends the run before the swap.
+  for file in lattice-agent lattice-agent.env; do
+    name="spoiled-$manager-$file"
+    old_install "$name"
+    if run_keep "$name" "$SPOIL_BIN:$keep_path" SPOIL="$KEEP_TMP/$name/$file.lattice-new"; then keep_fail "$name" "a file that changed was installed"; fi
+    expect_old_files "$name"
+    if grep -q "^$stop" "$KEEP_TMP/$name/svc.calls"; then keep_fail "$name" "the service was stopped"; fi
+  done
   # The disk is asked to write before the service stops.
   name="sync-$manager"
   old_install "$name"
