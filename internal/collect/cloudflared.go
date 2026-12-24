@@ -45,9 +45,9 @@ func cloudflaredTarget(service string) (ProxyEdge, bool) {
 func cloudflaredShadows(earlier, later string) bool {
 	earlier, later = strings.ToLower(strings.TrimSuffix(earlier, ".")), strings.ToLower(strings.TrimSuffix(later, "."))
 	switch {
-	case earlier == "":
+	case earlier == "" || earlier == "*":
 		return true
-	case later == "":
+	case later == "" || later == "*":
 		return false
 	case earlier == later:
 		return true
@@ -155,7 +155,9 @@ func parseCloudflaredEdges(raw []byte) ([]ProxyEdge, string, bool) {
 		switch string(key) {
 		case "hostname":
 			host := string(bytes.Trim(bytes.TrimSpace(value), `"'`))
-			if structuralHost(host) {
+			if host == "*" {
+				name = ""
+			} else if structuralHost(host) {
 				name = host
 			} else {
 				complete = false
