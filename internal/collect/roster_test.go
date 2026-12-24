@@ -235,7 +235,7 @@ func TestEveryProcessHasOneOwner(t *testing.T) {
 			t.Errorf("%s: got %+v, want %+v", path, got, want)
 		}
 	}
-	if got := cgroupPath("12:pids:/x\n1:name=systemd:/system.slice/a.service\n0::/\n"); got != "/system.slice/a.service" {
+	if got, v2 := cgroupPath("12:pids:/x\n1:name=systemd:/system.slice/a.service\n0::/\n"); v2 || got != "/system.slice/a.service" {
 		t.Errorf("a host with systemd on cgroup v1: got %q", got)
 	}
 }

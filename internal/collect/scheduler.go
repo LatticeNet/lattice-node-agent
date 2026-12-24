@@ -182,6 +182,7 @@ type collectorState struct {
 	lastRun      time.Time
 	lastHash     string
 	lastFullSent time.Time
+	confirmNext  bool
 }
 
 // SchedulerOptions configures a Scheduler.
@@ -231,13 +232,16 @@ type StepResult struct {
 	Batch     model.FactBatch
 	Emit      bool // true when the batch should be transmitted (full or hash-only)
 	Err       error
+	Changed   bool `json:"-"` // a new snapshot, not a periodic full resend
+	Confirm   bool `json:"-"` // first unchanged scan after a change
 }
 
 // Tick runs every enabled collector whose cadence is due using a single shared
 // CommandCache. Unchanged snapshots emit nothing until FullResend elapses,
 // unless emitHashKeepalive is true (for TTL refresh).
 func (s *Scheduler) Tick(ctx context.Context, emitHashKeepalive bool) []StepResult {
-	at := s.now().UTC()
+	now := s.now()
+	at := now.UTC()
 	cache := NewCommandCache(s.defaultRunner)
 	var out []StepResult
 
@@ -252,10 +256,12 @@ func (s *Scheduler) Tick(ctx context.Context, emitHashKeepalive bool) []StepResu
 			s.states[name] = st
 		}
 		cadence := col.Cadence()
-		if !st.lastRun.IsZero() && cadence > 0 && at.Sub(st.lastRun) < cadence {
+		if !st.lastRun.IsZero() && cadence > 0 && now.Sub(st.lastRun) < cadence {
 			continue
 		}
-		st.lastRun = at
+		st.lastRun = now
+		confirm := st.confirmNext
+		st.confirmNext = false
 
 		batch, err := col.Collect(ctx, s.nodeID, at, cache)
 		if err != nil {
@@ -279,11 +285,12 @@ func (s *Scheduler) Tick(ctx context.Context, emitHashKeepalive bool) []StepResu
 		batch.Hash = hash
 
 		changed := st.lastHash == "" || st.lastHash != hash
-		resendDue := st.lastFullSent.IsZero() || at.Sub(st.lastFullSent) >= s.fullResend
+		st.confirmNext = changed
+		resendDue := st.lastFullSent.IsZero() || now.Sub(st.lastFullSent) >= s.fullResend
 		if changed || resendDue {
 			st.lastHash = hash
-			st.lastFullSent = at
-			out = append(out, StepResult{Collector: name, Batch: batch, Emit: true})
+			st.lastFullSent = now
+			out = append(out, StepResult{Collector: name, Batch: batch, Emit: true, Changed: changed, Confirm: confirm && !changed})
 			continue
 		}
 		if emitHashKeepalive {
@@ -296,7 +303,7 @@ func (s *Scheduler) Tick(ctx context.Context, emitHashKeepalive bool) []StepResu
 				ObservedAt: at,
 				TTLSec:     batch.TTLSec,
 			}
-			out = append(out, StepResult{Collector: name, Batch: keepalive, Emit: true})
+			out = append(out, StepResult{Collector: name, Batch: keepalive, Emit: true, Confirm: confirm})
 			continue
 		}
 		out = append(out, StepResult{Collector: name, Batch: batch, Emit: false})
@@ -313,7 +320,7 @@ func (s *Scheduler) SyncStoredHash(collector, storedHash string) {
 		return
 	}
 	if storedHash != st.lastHash {
-		st.lastHash = ""
+		// Resend without treating lost server state as a fresh local change.
 		st.lastFullSent = time.Time{}
 	}
 }

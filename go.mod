@@ -4,7 +4,7 @@ go 1.26.0
 
 toolchain go1.26.12
 
-require github.com/LatticeNet/lattice-sdk v0.2.27-alpha.1
+require github.com/LatticeNet/lattice-sdk v0.2.28-alpha.1
 
 require github.com/creack/pty v1.1.24
 

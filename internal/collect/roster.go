@@ -52,9 +52,10 @@ type owner struct {
 }
 
 type process struct {
-	pid   int
-	exe   string // base name only; the path stays on the node
-	owner owner
+	pid    int
+	exe    string // base name only; the path stays on the node
+	owner  owner
+	v2Path string // host-local only; empty on the v1 hierarchy
 }
 
 // listenSet is what one owner has bound.
@@ -406,11 +407,15 @@ func readProcesses(root string) ([]process, error) {
 		}
 		// Any bytes can be a file name, and the server takes only UTF-8.
 		exe = strings.ToValidUTF8(exe, "_")
-		o := ownerOfCgroup(cgroupPath(string(cgroup)))
+		path, v2 := cgroupPath(string(cgroup))
+		o := ownerOfCgroup(path)
+		if !v2 {
+			path = ""
+		}
 		if o.kind == ownerProcess {
 			o.name, o.uid = exe, readUID(dir)
 		}
-		out = append(out, process{pid: pid, exe: exe, owner: o})
+		out = append(out, process{pid: pid, exe: exe, owner: o, v2Path: path})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
 	return out, nil
@@ -418,17 +423,17 @@ func readProcesses(root string) ([]process, error) {
 
 // cgroupPath picks the v2 line of /proc/<pid>/cgroup, or systemd's own v1
 // hierarchy on a host that still mounts one.
-func cgroupPath(raw string) string {
+func cgroupPath(raw string) (path string, v2 bool) {
 	v1 := ""
 	for _, line := range strings.Split(raw, "\n") {
 		if path, ok := strings.CutPrefix(line, "0::"); ok && path != "/" {
-			return path
+			return path, true
 		}
 		if _, path, ok := strings.Cut(line, ":name=systemd:"); ok {
 			v1 = path
 		}
 	}
-	return v1
+	return v1, false
 }
 
 var containerCgroupRe = regexp.MustCompile(`(?:docker[-/]|libpod-|cri-containerd-|crio-)([0-9a-f]{64})`)

@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"runtime"
 	"strconv"
@@ -38,7 +39,7 @@ func Collect() model.Metrics {
 	now := time.Now().UTC()
 	m := model.Metrics{CollectedAt: now}
 	m.Load1, m.Load5, m.Load15 = readLoadAvg()
-	m.MemoryUsed, m.MemoryTotal, m.SwapUsed, m.SwapTotal = readMemoryAndSwap()
+	readMemoryAndSwap(&m)
 	m.DiskUsed, m.DiskTotal = readDisk("/")
 	m.Disks = collectDiskMounts()
 	m.NetRxBytes, m.NetTxBytes = readNetDev()
@@ -184,41 +185,42 @@ func readLoadAvg() (l1, l5, l15 float64) {
 	return l1, l5, l15
 }
 
-func readMemory() (used, total uint64) {
-	u, t, _, _ := readMemoryAndSwap()
-	return u, t
-}
-
-func readMemoryAndSwap() (used, total, swapUsed, swapTotal uint64) {
+func readMemoryAndSwap(m *model.Metrics) {
 	file, err := os.Open("/proc/meminfo")
 	if err != nil {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
-		return ms.Alloc, ms.Sys, 0, 0
+		m.MemoryUsed, m.MemoryTotal = ms.Alloc, ms.Sys
+		return
 	}
 	defer file.Close()
+	parseMeminfo(file, m)
+}
+
+func parseMeminfo(r io.Reader, m *model.Metrics) {
 	values := map[string]uint64{}
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) < 2 {
 			continue
 		}
 		key := strings.TrimSuffix(fields[0], ":")
-		v, _ := strconv.ParseUint(fields[1], 10, 64)
-		values[key] = v * 1024
+		if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			values[key] = v * 1024
+		}
 	}
-	total = values["MemTotal"]
-	available := values["MemAvailable"]
-	if total > available {
-		used = total - available
+	m.MemoryTotal, m.SwapTotal = values["MemTotal"], values["SwapTotal"]
+	m.SwapUsed = m.SwapTotal - min(m.SwapTotal, values["SwapFree"])
+	anon, present := values["AnonPages"]
+	anon += values["Shmem"]
+	if present {
+		m.MemoryUsed = min(m.MemoryTotal, anon)
+	} else {
+		m.MemoryUsed = m.MemoryTotal - min(m.MemoryTotal, values["MemAvailable"])
 	}
-	swapTotal = values["SwapTotal"]
-	swapFree := values["SwapFree"]
-	if swapTotal > swapFree {
-		swapUsed = swapTotal - swapFree
-	}
-	return used, total, swapUsed, swapTotal
+	// SwapCached pages still have a resident copy counted above.
+	m.MemoryAnonSwap = anon + (m.SwapUsed - min(m.SwapUsed, values["SwapCached"]))
 }
 
 func readDisk(path string) (used, total uint64) {
