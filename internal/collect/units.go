@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
@@ -32,15 +37,24 @@ const (
 	maxListenBytes = 1 << 20
 	maxFactBytes   = 16 << 10
 
-	unitProperties = "Id,LoadState,ActiveState,SubState,Result,UnitFileState,NRestarts,FragmentPath,MainPID,ActiveEnterTimestamp,Type"
+	unitProperties      = "Id,LoadState,ActiveState,SubState,Result,UnitFileState,NRestarts,FragmentPath,DropInPaths,MainPID,ActiveEnterTimestamp,Type"
+	runtimeUnitDir      = "/run/systemd/system/"
+	maxTrialStatusBytes = 4 << 10
+)
+
+var (
+	trialIDPattern     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	trialReasonPattern = regexp.MustCompile(`^[a-z0-9_]{0,40}$`)
+	trialUnitPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,128}\.service$`)
 )
 
 // UnitsCollector reports every systemd service that runs, has failed, is
 // enabled, or was installed by hand, every user service that runs, and the
 // processes that belong to neither a unit nor a container.
 type UnitsCollector struct {
-	Roster *Roster
-	Fronts FrontConfigs
+	Roster         *Roster
+	Fronts         FrontConfigs
+	TrialStatusDir string // defaults to /run/lattice-trials/status
 
 	units    []unitStatus
 	seen     string
@@ -52,6 +66,7 @@ type unitStatus struct {
 	name, origin, enabled, typ string // origin is empty when the unit file is gone
 	active, sub, result, since string
 	restarts, mainPID          int
+	trial                      bool
 }
 
 // serviceSpec, serviceState and listenSet are common to every service.
@@ -63,14 +78,18 @@ type serviceSpec struct {
 }
 
 type serviceState struct {
-	Active   string `json:"active"` // systemd's words, for containers too
-	Sub      string `json:"sub"`
-	Result   string `json:"result,omitempty"`
-	Restarts int    `json:"restarts,omitempty"`
-	Since    string `json:"since,omitempty"`
-	Count    int    `json:"count,omitempty"` // processes, or replicas that run
-	Replicas int    `json:"replicas,omitempty"`
-	ExitCode int    `json:"exit_code,omitempty"`
+	Active      string `json:"active"` // systemd's words, for containers too
+	Sub         string `json:"sub"`
+	Result      string `json:"result,omitempty"`
+	Restarts    int    `json:"restarts,omitempty"`
+	Since       string `json:"since,omitempty"`
+	Count       int    `json:"count,omitempty"` // processes, or replicas that run
+	Replicas    int    `json:"replicas,omitempty"`
+	ExitCode    int    `json:"exit_code,omitempty"`
+	Trial       bool   `json:"trial,omitempty"`
+	TrialID     string `json:"trial_id,omitempty"`
+	TrialState  string `json:"trial_state,omitempty"`
+	TrialReason string `json:"trial_reason,omitempty"`
 }
 
 func (c *UnitsCollector) Name() string { return "units" }
@@ -98,9 +117,23 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 		exeOf[p.pid] = p.exe
 	}
 
+	// The watchdog can revert a trial while systemctl's answer is cached, or
+	// remove a transient /run unit file completely on revert.
+	statusPath := cmp.Or(c.TrialStatusDir, "/run/lattice-trials/status")
+	statusDir, err := os.OpenRoot(statusPath)
+	if err == nil {
+		defer statusDir.Close()
+	}
 	b := newServiceBatch(nodeID, c.Name(), at)
+	seenUnits := make(map[string]bool, len(c.units))
 	for _, u := range c.units {
-		if !u.reported() {
+		seenUnits[u.name] = true
+		state := serviceState{Active: u.active, Sub: u.sub, Result: u.result, Restarts: roughly(u.restarts), Since: u.since, Trial: u.trial}
+		if statusDir != nil {
+			state.readTrialStatus(statusDir, u.name)
+		}
+		// A revert can leave a previously disabled package unit inactive.
+		if !u.reported() && state.TrialID == "" {
 			continue
 		}
 		o := owner{kind: ownerUnit, name: u.name}
@@ -111,8 +144,25 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 		b.add(serviceID(nodeID, "systemd", u.name), u.name,
 			map[string]string{"supervisor": "systemd", "unit": u.name, "origin": u.origin, "exe": exe},
 			serviceSpec{Supervisor: "systemd", Origin: u.origin, Enabled: u.enabled, Type: u.typ},
-			serviceState{Active: u.active, Sub: u.sub, Result: u.result, Restarts: roughly(u.restarts), Since: u.since},
-			view.listening(o))
+			state, view.listening(o))
+	}
+	if statusDir != nil {
+		entries, _ := os.ReadDir(statusPath)
+		for _, e := range entries[:min(len(entries), 64)] {
+			unit, ok := strings.CutSuffix(e.Name(), ".json")
+			if !ok || seenUnits[unit] || !trialUnitPattern.MatchString(unit) {
+				continue
+			}
+			state := serviceState{Active: "inactive", Sub: "dead"}
+			state.readTrialStatus(statusDir, unit)
+			if state.TrialID == "" {
+				continue
+			}
+			b.add(serviceID(nodeID, "systemd", unit), unit,
+				map[string]string{"supervisor": "systemd", "unit": unit},
+				serviceSpec{Supervisor: "systemd"},
+				state, listenSet{})
+		}
 	}
 	// Only a socket unit whose service is not running leaves systemd itself
 	// holding a port.
@@ -151,6 +201,45 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 	c.Fronts.collect(ctx, b, view, groups)
 	b.addConnections(view, groups)
 	return b.batch()
+}
+
+func (s *serviceState) readTrialStatus(dir *os.Root, unit string) {
+	if !filepath.IsLocal(unit) || filepath.Base(unit) != unit {
+		return
+	}
+	name := unit + ".json"
+	info, err := dir.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxTrialStatusBytes {
+		return
+	}
+	file, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) || opened.Size() > maxTrialStatusBytes {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxTrialStatusBytes))
+	if err != nil || int64(len(raw)) != opened.Size() {
+		return
+	}
+	status := struct {
+		TrialID string  `json:"trial_id"`
+		State   string  `json:"state"`
+		Reason  *string `json:"reason"`
+	}{Reason: new(string)} // An omitted reason is empty, but null is not a string.
+	if json.Unmarshal(raw, &status) != nil || status.Reason == nil {
+		return
+	}
+	if !trialIDPattern.MatchString(status.TrialID) || !trialReasonPattern.MatchString(*status.Reason) {
+		return
+	}
+	switch status.State {
+	case "active", "reverted", "promoted":
+		s.TrialID, s.TrialState, s.TrialReason = status.TrialID, status.State, *status.Reason
+	}
 }
 
 // roughly keeps two digits: the count of a crash loop grows on every scan, and
@@ -249,6 +338,8 @@ func parseUnits(shown []byte) []unitStatus {
 		u := unitStatus{
 			name: p["Id"], origin: unitOrigin(p["FragmentPath"]), enabled: p["UnitFileState"], typ: p["Type"],
 			active: p["ActiveState"], sub: p["SubState"], result: p["Result"],
+			trial: strings.HasPrefix(p["FragmentPath"], runtimeUnitDir) ||
+				slices.Contains(strings.Fields(p["DropInPaths"]), runtimeUnitDir+p["Id"]+".d/90-lattice-trial.conf"),
 		}
 		if p["LoadState"] == "not-found" {
 			u.origin = ""
