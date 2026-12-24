@@ -28,20 +28,21 @@ type fakeProcess struct {
 
 // host is a machine made of files and canned command output.
 type host struct {
-	t         *testing.T
-	proc      string
-	ss        string
-	list      string
-	unitFiles string
-	show      string
-	fail      map[string]error
-	docker    string
-	dockerErr error
-	files     map[string]string
-	etc       string // where sync writes files
-	calls     map[string]int
-	roster    *Roster
-	units     *UnitsCollector
+	t           *testing.T
+	proc        string
+	ss          string
+	established string
+	list        string
+	unitFiles   string
+	show        string
+	fail        map[string]error
+	docker      string
+	dockerErr   error
+	files       map[string]string
+	etc         string // where sync writes files
+	calls       map[string]int
+	roster      *Roster
+	units       *UnitsCollector
 }
 
 func newHost(t *testing.T, processes ...fakeProcess) *host {
@@ -100,6 +101,9 @@ func (h *host) start(p fakeProcess) {
 
 func (h *host) run(_ context.Context, name string, args ...string) ([]byte, error) {
 	key := name
+	if name == "ss" && strings.Join(args, " ") == "-tnpH state established" {
+		key = "established"
+	}
 	if name == "systemctl" {
 		key = args[0]
 	}
@@ -110,6 +114,8 @@ func (h *host) run(_ context.Context, name string, args ...string) ([]byte, erro
 	switch key {
 	case "ss":
 		return []byte(h.ss), nil
+	case "established":
+		return []byte(h.established), nil
 	case "list-units":
 		return []byte(h.list), nil
 	case "list-unit-files":
@@ -138,10 +144,13 @@ func (h *host) scan(at time.Time) (units, containers map[string]service, unitsEr
 
 type service struct {
 	model.GraphEntity
-	spec   serviceSpec
-	state  serviceState
-	listen listenSet
-	links  []model.GraphEdge
+	spec     serviceSpec
+	state    serviceState
+	listen   listenSet
+	forwards struct {
+		Rules []forwardRule `json:"rules"`
+	}
+	links []model.GraphEdge
 }
 
 func services(t *testing.T, batch model.FactBatch) map[string]service {
@@ -167,6 +176,8 @@ func services(t *testing.T, batch model.FactBatch) map[string]service {
 			err = json.Unmarshal(f.Value, &s.state)
 		case "service.listen":
 			err = json.Unmarshal(f.Value, &s.listen)
+		case "service.forwards":
+			err = json.Unmarshal(f.Value, &s.forwards)
 		default:
 			t.Fatalf("fact key %s is not one the server knows", f.Key)
 		}
@@ -416,6 +427,9 @@ func TestContainersAreServicesOfTheirOwn(t *testing.T) {
 tcp LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=12,fd=3))
 tcp LISTEN 0 4096 0.0.0.0:9100 0.0.0.0:* users:(("hostnet",pid=13,fd=3))
 `
+	h.established = `0 0 127.0.0.1:51000 127.0.0.1:8008 users:(("hostnet",pid=13,fd=11))
+0 0 127.0.0.1:51001 127.0.0.1:443 users:(("hostnet",pid=13,fd=12))
+`
 	h.list = "docker.service loaded active running a\nnginx.service loaded active running b\n"
 	h.show = shown("docker.service", "active", "running", "/usr/lib/systemd/system/docker.service") + shown("nginx.service", "active", "running", "/usr/lib/systemd/system/nginx.service")
 	h.files["/etc/nginx/sites-enabled/nezha"] = "server {\n listen 443 ssl;\n server_name nezha.example.org;\n location /" + secretMarker + " { proxy_pass http://127.0.0.1:8008; }\n}\n"
@@ -437,6 +451,15 @@ tcp LISTEN 0 4096 0.0.0.0:9100 0.0.0.0:* users:(("hostnet",pid=13,fd=3))
 		t.Errorf("got %v; docker asked %d times, ss %d", keys(got), h.calls["docker"], h.calls["ss"])
 	}
 	nezha := got["service:node-1/compose/dashboard/dashboard"]
+	if fmt.Sprint(nezha.listen.Published) != "[tcp/127.0.0.1:8008]" {
+		t.Errorf("published ports: %v", nezha.listen.Published)
+	}
+	if links := got["service:node-1/container/node-exporter"].links; len(links) != 2 || links[0].To != nezha.ID || links[1].To != "service:node-1/systemd/nginx.service" {
+		t.Errorf("connections from a host-network container: %+v", links)
+	}
+	if p := got["service:node-1/container/node-exporter"].listen.Published; p == nil || len(p) != 0 {
+		t.Errorf("host network requires an explicit empty published list, got %#v", p)
+	}
 	if nezha.Name != "nezha-dashboard" || fmt.Sprint(nezha.listen.Ports) != "[tcp/127.0.0.1:8008]" || nezha.Labels["lattice.group"] != "ops" || nezha.Labels["supervisor"] != "compose" {
 		t.Errorf("nezha: %+v", nezha)
 	}
@@ -1008,5 +1031,48 @@ func TestABatchStaysBelowTheServersBodyLimit(t *testing.T) {
 	first, last := got["service:node-1/systemd/s0.service"].listen, got[fmt.Sprintf("service:node-1/systemd/s%d.service", maxServices-1)].listen
 	if len(raw) > 2<<20 || len(got) != maxServices || len(first.Ports) != maxListenRanges || len(last.Ports) != 0 || !last.Truncated {
 		t.Errorf("%d bytes, %d services, first %d ports, last %+v", len(raw), len(got), len(first.Ports), last)
+	}
+}
+
+func TestConnectsToOnlyFromLoopbackClients(t *testing.T) {
+	h := newHost(t,
+		fakeProcess{pid: 10, exe: "/bin/client", cgroup: "/system.slice/client.service"},
+		fakeProcess{pid: 11, exe: "/bin/api", cgroup: "/system.slice/api.service"},
+	)
+	for _, name := range []string{"client", "api"} {
+		h.list += name + ".service loaded active running x\n"
+		h.show += shown(name+".service", "active", "running", "/etc/systemd/system/"+name+".service")
+	}
+	h.ss = `tcp LISTEN 0 128 0.0.0.0:7001 *:* users:(("api",pid=11,fd=4))
+tcp LISTEN 0 128 [::1]:7002 *:* users:(("api",pid=11,fd=5))
+tcp LISTEN 0 128 127.0.0.1:7003 *:* users:(("api",pid=11,fd=6))
+tcp LISTEN 0 128 192.0.2.10:7004 *:* users:(("api",pid=11,fd=7))
+udp UNCONN 0 0 *:7005 *:* users:(("api",pid=11,fd=8))
+`
+	h.established = `0 0 127.0.0.2:41000 127.0.0.1:7001 users:(("client",pid=10,fd=3))
+0 0 127.0.0.1:7001 127.0.0.2:41000 users:(("api",pid=11,fd=11))
+0 0 127.0.0.1:41001 127.0.0.1:7001 users:(("client",pid=10,fd=4))
+ESTAB 0 0 [::1]:41002 [::1]:7002 users:(("client",pid=10,fd=5))
+0 0 127.0.0.1:41003 127.0.0.1:7003 users:(("api",pid=11,fd=12))
+0 0 127.0.0.1:41004 127.0.0.1:7003 users:(("other",pid=1000,fd=3))
+0 0 192.0.2.10:41005 127.0.0.1:7003 users:(("client",pid=10,fd=6))
+0 0 127.0.0.1:41006 192.0.2.10:7003 users:(("client",pid=10,fd=7))
+0 0 127.0.0.1:41007 127.0.0.1:7004 users:(("client",pid=10,fd=8))
+0 0 127.0.0.1:41008 127.0.0.1:7005 users:(("client",pid=10,fd=9))
+`
+	const client, api = "service:node-1/systemd/client.service", "service:node-1/systemd/api.service"
+	units, _, err, _ := h.scan(scanTime)
+	if err != nil || len(units[client].links) != 2 || len(units[api].links) != 0 || h.calls["established"] != 1 {
+		t.Fatalf("got %v %v, calls %v: %v", units[client].links, units[api].links, h.calls, err)
+	}
+	for i, l := range units[client].links {
+		if l.Rel != "connects_to" || l.To != api || len(l.Attrs) != 1 || l.Attrs["target_port"] != strconv.Itoa(7001+i) {
+			t.Errorf("unexpected link: %+v", l)
+		}
+	}
+	h.fail["established"] = errors.New("ss failed")
+	units, _, err, _ = h.scan(scanTime.Add(time.Minute))
+	if err != nil || len(units) != 2 || len(units[client].links) != 0 {
+		t.Fatalf("failed established scan: %+v %v", units, err)
 	}
 }

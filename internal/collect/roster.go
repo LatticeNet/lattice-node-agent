@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -60,6 +61,7 @@ type process struct {
 type listenSet struct {
 	Ports     []string `json:"ports"`
 	HighUDP   []string `json:"udp_high,omitempty"`
+	Published []string `json:"published,omitzero"`
 	Truncated bool     `json:"truncated,omitempty"`
 }
 
@@ -74,7 +76,8 @@ type hostView struct {
 	// disputed are the sockets that processes of more than one owner hold,
 	// or a process nobody here knows. Only the certificates need it: what
 	// answers at such an address cannot be credited to one service.
-	disputed map[socket]bool
+	disputed    map[socket]bool
+	connections []localConnection
 }
 
 type socket struct {
@@ -168,7 +171,11 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		o, ok := v.byPID[e.PID]
 		// Published container ports belong to the container, and the Docker API
 		// reports them there.
-		if !ok || e.Process == "docker-proxy" {
+		if e.Process == "docker-proxy" {
+			holders[s] = owner{kind: ownerContainer} // resolved by published port
+			continue
+		}
+		if !ok {
 			continue
 		}
 		if e.Proto != "udp" || e.Port < low || e.Port > high {
@@ -186,7 +193,74 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		}
 	}
 	r.udpSince = held
+	if established, err := cache.Run(ctx, ss, "-tnpH", "state", "established"); err == nil {
+		v.readConnections(established, holders)
+	}
 	return v, nil
+}
+
+type localConnection struct {
+	client, server owner
+	port           int
+}
+
+// With both protocol and state selected, ss normally starts at Recv-Q.
+// Keep no peer information for a connection that leaves the host.
+func (v *hostView) readConnections(raw []byte, holders map[socket]owner) {
+	seen := map[localConnection]bool{}
+	for line := range bytes.Lines(raw) {
+		var local, peer netip.AddrPort
+		for field := range bytes.FieldsSeq(line) {
+			if bytes.IndexByte(field, ':') < 0 {
+				continue
+			}
+			addr, err := netip.ParseAddrPort(string(field))
+			if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 {
+				break
+			}
+			if local.IsValid() {
+				peer = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+				break
+			}
+			local = addr
+		}
+		if !peer.IsValid() {
+			continue
+		}
+		// The accepted half points back to an ephemeral port, not a listener.
+		wildcard := "0.0.0.0"
+		if peer.Addr().Is6() {
+			wildcard = "::"
+		}
+		var server owner
+		var listening bool
+		for _, addr := range []string{peer.Addr().String(), wildcard, "*"} {
+			s := socket{"tcp", addr, int(peer.Port())}
+			if v.disputed[s] {
+				break
+			}
+			if server, listening = holders[s]; listening {
+				break
+			}
+		}
+		if !listening {
+			continue
+		}
+		m := ssUsersRe.FindSubmatch(line)
+		if m == nil {
+			continue
+		}
+		pid, _ := strconv.Atoi(string(m[2]))
+		client, known := v.byPID[pid]
+		c := localConnection{client, server, int(peer.Port())}
+		if known && client != server && !seen[c] {
+			seen[c] = true
+			v.connections = append(v.connections, c)
+			if len(v.connections) == maxLinks {
+				return
+			}
+		}
+	}
 }
 
 // owners lists the owners of one kind in a fixed order.

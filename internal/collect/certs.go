@@ -204,7 +204,10 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 	for i, s := range served[:min(len(served), maxLinks)] {
 		// One service may serve one certificate on several ports; the server
 		// tells such links apart by their number.
-		out.Edges = append(out.Edges, model.GraphEdge{From: s.service, To: ids[s.lineage], Rel: "secured_by", Seq: i + 1, Attrs: s.attrs()})
+		attrs := s.attrs()
+		attrs["at"] = pass.at.UTC().Format(time.RFC3339)
+		attrs["within_s"] = strconv.Itoa(pass.withinSec)
+		out.Edges = append(out.Edges, model.GraphEdge{From: s.service, To: ids[s.lineage], Rel: "secured_by", Seq: i + 1, Attrs: attrs})
 	}
 	return out, nil
 }

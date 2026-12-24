@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -133,13 +134,17 @@ func TestFrontsDoNotReadWhateverAPatternFinds(t *testing.T) {
 	h := newHost(t)
 	h.files["/etc/nginx/sites-enabled/site"] = "server { listen 80; }\n"
 	h.files["/etc/nginx/sites-enabled/site.key"] = secretMarker
+	h.files["/proc/123/environ"] = secretMarker
 	h.sync()
+	if err := os.Symlink(filepath.Join(h.etc, "proc/123/environ"), filepath.Join(h.etc, "etc/nginx/sites-enabled/config")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("site.key", filepath.Join(h.etc, "/etc/nginx/sites-enabled/innocent")); err != nil {
 		t.Fatal(err)
 	}
 	var opened []string
 	files := newHostFiles(context.Background(), h.etc, func(path string) { opened = append(opened, filepath.Base(path)) })
-	if got := (FrontConfigs{}).read(files, nginxConfigGlobs); len(got) != 1 || fmt.Sprint(opened) != "[site]" {
+	if got := slices.Collect((FrontConfigs{}).read(files, nginxConfigGlobs)); len(got) != 1 || fmt.Sprint(opened) != "[site]" {
 		t.Errorf("read %d files, opened %v", len(got), opened)
 	}
 }

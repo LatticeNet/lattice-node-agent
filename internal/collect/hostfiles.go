@@ -75,7 +75,9 @@ func (f *hostFiles) open(path string, limit int64) (io.ReadCloser, error) {
 		}
 		return err
 	}
-	if keyName(filepath.Base(resolved)) {
+	// Procfs reports cmdline and environ as regular files of zero bytes.
+	// A symlink under a configuration glob must not make them readable.
+	if strings.HasPrefix(resolved, "/proc/") || strings.HasPrefix(strings.TrimPrefix(resolved, f.root), "/proc/") || keyName(filepath.Base(resolved)) {
 		return nil, fmt.Errorf("open %s: %w", path, errUnfit)
 	}
 	if err := fits(os.Lstat(resolved)); err != nil {

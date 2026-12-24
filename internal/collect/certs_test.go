@@ -1090,7 +1090,7 @@ func TestLimits(t *testing.T) {
 	})
 }
 
-func TestAnUnchangedHostKeepsOneHashAndIsAskedEverySixHours(t *testing.T) {
+func TestAnUnchangedHostKeepsOneHashPerHandshakePass(t *testing.T) {
 	h := newCertHost(t)
 	site := issue(t, issuedAt, "site.example.net")
 	h.certbot("site.example.net", site)
@@ -1111,9 +1111,26 @@ func TestAnUnchangedHostKeepsOneHashAndIsAskedEverySixHours(t *testing.T) {
 	if n, _ := nginx.count(); n != first {
 		t.Fatalf("an unchanged host was asked again within six hours: %d connections, then %d", first, n)
 	}
-	if got := h.hash(at.Add(10 * time.Minute)); got != want {
-		t.Error("the second round changed the hash")
+	checkTime := func(batchAt, passAt time.Time) {
+		t.Helper()
+		batch, err := h.collect(batchAt)
+		if err != nil || len(batch.Edges) != 1 || batch.Edges[0].Rel != "secured_by" {
+			t.Fatalf("handshake edges: %+v, %v", batch.Edges, err)
+		}
+		attrs := batch.Edges[0].Attrs
+		within, err := strconv.Atoi(attrs["within_s"])
+		if err != nil || within < 1 || within > int(passBudget.Seconds()) || attrs["at"] != passAt.UTC().Format(time.RFC3339) {
+			t.Errorf("handshake time at %v: %+v", batchAt, attrs)
+		}
 	}
+	checkTime(at, scanTime)
+	next := at.Add(10 * time.Minute)
+	if got := h.hash(next); got == want {
+		t.Error("the next handshake must change the hash")
+	} else {
+		want = got
+	}
+	checkTime(next, next)
 	if n, _ := nginx.count(); n != 2*first {
 		t.Errorf("after six hours: %d connections, want %d", n, 2*first)
 	}

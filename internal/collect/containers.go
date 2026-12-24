@@ -341,7 +341,8 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 	b := newServiceBatch(nodeID, c.Name(), at)
 	exited := c.Roster.exitedSince(list, at)
 	listed := map[string]bool{}
-	for _, g := range groupContainers(nodeID, list) {
+	groups := groupContainers(nodeID, list)
+	for _, g := range groups {
 		labels := map[string]string{
 			"supervisor": "container", "image": g.members[0].Image,
 			"compose_project": g.project, "compose_service": g.service,
@@ -355,13 +356,17 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 		// A container on the host's network publishes nothing; its sockets are
 		// in ss under its own cgroup.
 		sockets := g.published()
+		published, cut := portRanges(sockets, maxListenRanges)
 		for _, m := range g.members {
 			listed[m.ID] = true
 			sockets = append(sockets, view.sockets[owner{kind: ownerContainer, name: m.ID}]...)
 		}
 		state := g.state()
 		state.Since = g.downSince(exited)
-		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, state, newListenSet(sockets, nil))
+		listen := newListenSet(sockets, nil)
+		listen.Published = published
+		listen.Truncated = listen.Truncated || cut
+		b.add(g.id, g.name, labels, serviceSpec{Supervisor: labels["supervisor"]}, state, listen)
 	}
 	// Podman, containerd or a second Docker daemon: known by its processes only.
 	for _, o := range view.owners(ownerContainer) {
@@ -369,9 +374,12 @@ func (c ContainersCollector) Collect(ctx context.Context, nodeID string, at time
 			continue
 		}
 		name := truncateString(o.name, 12)
+		listen := view.listening(o)
+		listen.Published = []string{}
 		b.add(serviceID(nodeID, "container", name), name,
 			map[string]string{"supervisor": "container", "exe": view.first[o].exe},
-			serviceSpec{Supervisor: "container"}, serviceState{Active: "active", Sub: "running"}, view.listening(o))
+			serviceSpec{Supervisor: "container"}, serviceState{Active: "active", Sub: "running"}, listen)
 	}
+	b.addConnections(view, groups)
 	return b.batch()
 }

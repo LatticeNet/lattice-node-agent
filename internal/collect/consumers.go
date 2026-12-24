@@ -217,11 +217,12 @@ func (p *passPlan) ask(address, name string) {
 // handshakes. It is not changed after the pass hands it over, and it is all
 // that is known until the next pass replaces it.
 type consumerPass struct {
-	key    string
-	at     time.Time
-	owners map[string]string
-	files  map[string]bool                 // what the lineages' files were when it began
-	leaves map[string]map[string]*certLeaf // by address and name
+	key       string
+	at        time.Time
+	withinSec int
+	owners    map[string]string
+	files     map[string]bool                 // what the lineages' files were when it began
+	leaves    map[string]map[string]*certLeaf // by address and name
 }
 
 // runPass asks every address for its names, one connection per address at a
@@ -235,6 +236,7 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 	if perHandshake <= 0 {
 		perHandshake = handshakeTimeout
 	}
+	started := time.Now()
 	result := &consumerPass{key: plan.key, at: at, owners: plan.owners, files: plan.files, leaves: make(map[string]map[string]*certLeaf, len(plan.asks))}
 	var mu sync.Mutex
 	var workers sync.WaitGroup
@@ -284,6 +286,7 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 	}
 	close(queue)
 	workers.Wait()
+	result.withinSec = 1 + int(time.Since(started)/time.Second)
 	return result
 }
 
