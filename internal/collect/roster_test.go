@@ -103,7 +103,7 @@ func (h *host) run(_ context.Context, name string, args ...string) ([]byte, erro
 	key := name
 	if name == "ss" {
 		switch strings.Join(args, " ") {
-		case "-tnpH state established dst 127.0.0.0/8 or dst [::1] or dst [::ffff:127.0.0.0]/104":
+		case "-tnpH state established dst 127.0.0.0/8 or dst [::1]":
 			key = "established"
 		case "-tnpH state established":
 			key = "fallback"

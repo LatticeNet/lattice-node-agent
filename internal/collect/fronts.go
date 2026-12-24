@@ -155,16 +155,31 @@ func parseRealmForwardEdges(raw []byte) ([]ProxyEdge, bool) {
 		}
 		listen, remote = "", ""
 	}
+	var section string
 	for line := range bytes.Lines(raw) {
 		line, _, _ = bytes.Cut(line, []byte("#"))
 		line = bytes.TrimSpace(line)
-		if bytes.HasPrefix(line, []byte("[")) {
-			flush()
+		if len(line) == 0 {
 			continue
 		}
-		key, value, _ := bytes.Cut(line, []byte("="))
+		if bytes.HasPrefix(line, []byte("[")) {
+			flush()
+			section = string(line)
+			if section != "[[endpoints]]" && section != "[network]" && section != "[log]" && section != "[dns]" {
+				complete = false
+			}
+			continue
+		}
+		key, value, hasEq := bytes.Cut(line, []byte("="))
+		if !hasEq {
+			complete = false
+			continue
+		}
 		field := string(bytes.TrimSpace(key))
 		if field != "listen" && field != "remote" {
+			if section == "[[endpoints]]" || field == "endpoints" {
+				complete = false
+			}
 			continue
 		}
 		value = bytes.TrimSpace(value)

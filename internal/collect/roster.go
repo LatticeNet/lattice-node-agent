@@ -196,7 +196,7 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 	r.udpSince = held
 	// Filter before the runner's 1 MiB limit. Older ss versions may not
 	// understand the filter; the parser still checks both addresses.
-	established, err := cache.Run(ctx, ss, "-tnpH", "state", "established", "dst", "127.0.0.0/8", "or", "dst", "[::1]", "or", "dst", "[::ffff:127.0.0.0]/104")
+	established, err := cache.Run(ctx, ss, "-tnpH", "state", "established", "dst", "127.0.0.0/8", "or", "dst", "[::1]")
 	if err != nil {
 		established, err = cache.Run(ctx, ss, "-tnpH", "state", "established")
 	}

@@ -121,10 +121,10 @@ func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
 func nginxKnownInclude(path string) bool {
 	path = strings.TrimPrefix(strings.Trim(path, `"'`), "/etc/nginx/")
 	switch path {
-	case "conf.d/*.conf", "sites-enabled/*", "mime.types", "fastcgi_params", "scgi_params", "uwsgi_params", "proxy_params":
+	case "conf.d/*.conf", "sites-enabled/*", "mime.types", "fastcgi_params", "scgi_params", "uwsgi_params", "proxy_params", "modules-enabled/*.conf", "/etc/letsencrypt/options-ssl-nginx.conf":
 		return true
 	}
-	return strings.HasPrefix(path, "snippets/") && !strings.Contains(path, "..")
+	return false
 }
 
 func nginxTargets(arg string, upstreams map[string][]nginxUpstreamTarget) []nginxUpstreamTarget {
