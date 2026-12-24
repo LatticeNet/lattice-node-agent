@@ -106,13 +106,14 @@ func reportHostFacts(ctx context.Context, cfg agentConfig, sched *collect.Schedu
 		var ack model.FactBatchAck
 		if err := postJSONContext(ctx, cfg.Server+"/api/agent/facts", cfg.Token, batch, &ack); err != nil {
 			// Never log a response body: it may echo the rejected input.
-			status, _ := agentHTTPStatusCode(err)
-			if status == http.StatusBadRequest {
-				log.Printf("dropping rejected %s fact batch (HTTP 400)", batch.Collector)
+			switch status, _ := agentHTTPStatusCode(err); status {
+			case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+				log.Printf("dropping rejected %s fact batch (HTTP %d)", batch.Collector, status)
 				return true
+			default:
+				log.Printf("fact report %s failed (HTTP status %d)", batch.Collector, status)
+				return false
 			}
-			log.Printf("fact report %s failed (HTTP status %d)", batch.Collector, status)
-			return false
 		}
 		if ack.NeedsFull || (ack.StoredHash != "" && ack.StoredHash != batch.Hash) {
 			sched.SyncStoredHash(batch.Collector, ack.StoredHash)
@@ -157,7 +158,7 @@ func reportHostFacts(ctx context.Context, cfg agentConfig, sched *collect.Schedu
 
 func buildUsageSampler(cfg agentConfig) *collect.UsageSampler {
 	disabled := disabledCollectors(cfg.DisableCollectors)
-	if cfg.Level == model.AgentLevelPrivate || slices.Contains(disabled, "usage") {
+	if !cfg.ReportFacts || cfg.Level == model.AgentLevelPrivate || slices.Contains(disabled, "usage") {
 		return nil
 	}
 	return &collect.UsageSampler{

@@ -66,9 +66,9 @@ func NewFactBuffer(stateDir string) (*FactBuffer, error) {
 		return b, errors.New("invalid fact buffer")
 	}
 	for _, q := range saved {
-		if b.boot == "" || q.Boot != b.boot {
-			// A reboot breaks the monotonic timeline. Use wall age once,
-			// then measure the rest of the hold on the new boot's clock.
+		if b.boot == "" || q.Boot != b.boot || q.Captured > b.clock() {
+			// A reboot or container uptime reset breaks the monotonic timeline.
+			// Use wall age once, then measure the rest of the hold on the new clock.
 			q.Captured = b.clock() - max(0, time.Since(q.Batch.ObservedAt))
 			q.Boot = b.boot
 		}

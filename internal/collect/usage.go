@@ -105,11 +105,11 @@ func (s *UsageSampler) services(ctx context.Context, proc, nodeID string, at tim
 	view := &hostView{processes: processes, first: make(map[owner]process)}
 	paths := map[owner]string{}
 	for _, p := range processes {
-		path := strings.TrimPrefix(p.v2Path, "/")
-		if !filepath.IsLocal(path) || p.owner.kind == ownerProcess || p.owner.kind == ownerInit {
+		path := ownerCgroupPath(p.v2Path, p.owner)
+		if path == "" {
 			continue
 		}
-		if old := paths[p.owner]; old == "" || strings.Count(path, "/") < strings.Count(old, "/") {
+		if _, exists := paths[p.owner]; !exists {
 			paths[p.owner] = path
 			view.first[p.owner] = p
 		}
@@ -192,6 +192,29 @@ func (s *UsageSampler) services(ctx context.Context, proc, nodeID string, at tim
 		return cmp.Or(cmp.Compare(b.MemBytes, a.MemBytes), cmp.Compare(a.LocalKey, b.LocalKey))
 	})
 	return out[:min(len(out), maxUsageServices)]
+}
+
+func ownerCgroupPath(v2Path string, o owner) string {
+	if o.kind != ownerUnit && o.kind != ownerUserUnit && o.kind != ownerContainer {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(v2Path, "/"), "/")
+	inUserManager := false
+	for i, seg := range parts {
+		if o.kind == ownerUserUnit && !inUserManager {
+			inUserManager = seg == "user@"+o.uid+".service"
+			continue
+		}
+		if (o.kind == ownerContainer && strings.Contains(seg, o.name)) ||
+			((o.kind == ownerUnit || o.kind == ownerUserUnit) && seg == o.name) {
+			joined := strings.Join(parts[:i+1], "/")
+			if filepath.IsLocal(joined) {
+				return joined
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 func readUsage(root *os.Root, path string) (uint64, usageCounters) {

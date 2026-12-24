@@ -216,11 +216,11 @@ func parseMeminfo(r io.Reader, m *model.Metrics) {
 	anon += values["Shmem"]
 	if present {
 		m.MemoryUsed = min(m.MemoryTotal, anon)
+		// SwapCached pages still have a resident copy counted above.
+		m.MemoryAnonSwap = anon + (m.SwapUsed - min(m.SwapUsed, values["SwapCached"]))
 	} else {
 		m.MemoryUsed = m.MemoryTotal - min(m.MemoryTotal, values["MemAvailable"])
 	}
-	// SwapCached pages still have a resident copy counted above.
-	m.MemoryAnonSwap = anon + (m.SwapUsed - min(m.SwapUsed, values["SwapCached"]))
 }
 
 func readDisk(path string) (used, total uint64) {

@@ -16,9 +16,9 @@ func TestUsageSamplerCgroupWindows(t *testing.T) {
 	const user = "/user.slice/user@1000.service/app.slice/sync.service"
 	a, b, c := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
 	h := newHost(t,
-		fakeProcess{1, "app", unit + "/workers", 0}, fakeProcess{2, "app", unit, 0}, fakeProcess{3, "app", unit, 0},
-		fakeProcess{4, "sync", user, 1000}, fakeProcess{5, "sh", "/session.scope", 1000},
-		fakeProcess{6, "dockerd", "/", 0}, fakeProcess{7, "api", "/docker/" + a, 0},
+		fakeProcess{1, "app", unit + "/workers/a", 0}, fakeProcess{2, "app", unit + "/workers/b", 0},
+		fakeProcess{4, "sync", user + "/leaf", 1000}, fakeProcess{5, "sh", "/session.scope", 1000},
+		fakeProcess{6, "dockerd", "/", 0}, fakeProcess{7, "api", "/docker/" + a + "/init.scope", 0},
 		fakeProcess{8, "api", "/docker/" + b, 0}, fakeProcess{9, "db", "/docker/" + c, 0},
 		fakeProcess{10, "old", "/", 0},
 	)

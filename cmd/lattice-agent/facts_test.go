@@ -31,10 +31,12 @@ func TestFactsAreReportedOnLinuxUnlessTurnedOff(t *testing.T) {
 }
 
 func TestUsageCollectorVetoes(t *testing.T) {
-	if buildUsageSampler(agentConfig{Level: model.AgentLevelPrivate}) != nil || buildUsageSampler(agentConfig{DisableCollectors: "usage"}) != nil {
+	if buildUsageSampler(agentConfig{ReportFacts: false}) != nil ||
+		buildUsageSampler(agentConfig{ReportFacts: true, Level: model.AgentLevelPrivate}) != nil ||
+		buildUsageSampler(agentConfig{ReportFacts: true, DisableCollectors: "usage"}) != nil {
 		t.Fatal("usage not vetoed")
 	}
-	s := buildUsageSampler(agentConfig{Level: model.AgentLevelObserve, DisableCollectors: "kernelnet, services,docker"})
+	s := buildUsageSampler(agentConfig{ReportFacts: true, Level: model.AgentLevelObserve, DisableCollectors: "kernelnet, services,docker"})
 	if s == nil || !s.DisableKernelNet || !s.DisableUnits || !s.DisableContainers {
 		t.Fatal("individual usage vetoes not honored")
 	}
@@ -53,7 +55,7 @@ func TestRunUsageLoopPostsOnlyAfterFiveMinutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		cfg := agentConfig{NodeID: "old", Server: "https://old.invalid", DisableCollectors: "units,containers"}
+		cfg := agentConfig{NodeID: "old", Server: "https://old.invalid", ReportFacts: true, DisableCollectors: "units,containers"}
 		sampler := buildUsageSampler(cfg)
 		sampler.Roster.ProcRoot = proc
 		oldClient := httpClient

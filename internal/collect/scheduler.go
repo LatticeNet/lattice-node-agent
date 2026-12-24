@@ -260,8 +260,6 @@ func (s *Scheduler) Tick(ctx context.Context, emitHashKeepalive bool) []StepResu
 			continue
 		}
 		st.lastRun = now
-		confirm := st.confirmNext
-		st.confirmNext = false
 
 		batch, err := col.Collect(ctx, s.nodeID, at, cache)
 		if err != nil {
@@ -284,6 +282,7 @@ func (s *Scheduler) Tick(ctx context.Context, emitHashKeepalive bool) []StepResu
 		}
 		batch.Hash = hash
 
+		confirm := st.confirmNext
 		changed := st.lastHash == "" || st.lastHash != hash
 		st.confirmNext = changed
 		resendDue := st.lastFullSent.IsZero() || now.Sub(st.lastFullSent) >= s.fullResend
