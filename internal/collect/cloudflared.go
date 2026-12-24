@@ -42,8 +42,24 @@ func cloudflaredTarget(service string) (ProxyEdge, bool) {
 	return e, ok
 }
 
+func cloudflaredShadows(earlier, later string) bool {
+	earlier, later = strings.ToLower(strings.TrimSuffix(earlier, ".")), strings.ToLower(strings.TrimSuffix(later, "."))
+	switch {
+	case earlier == "":
+		return true
+	case later == "":
+		return false
+	case earlier == later:
+		return true
+	case strings.HasPrefix(earlier, "*."):
+		return strings.HasSuffix(later, earlier[1:])
+	}
+	return false
+}
+
 func parseCloudflaredEdges(raw []byte) ([]ProxyEdge, string, bool) {
 	var rules proxyRules
+	var seenNames []string
 	var name, service, tunnel string
 	complete, inIngress, sawIngress := true, false, false
 	listIndent, fieldIndent := -1, -1
@@ -51,6 +67,12 @@ func parseCloudflaredEdges(raw []byte) ([]ProxyEdge, string, bool) {
 		if listIndent == -1 {
 			return
 		}
+		for _, prev := range seenNames {
+			if cloudflaredShadows(prev, name) {
+				complete = false
+			}
+		}
+		seenNames = append(seenNames, name)
 		if e, ok := cloudflaredTarget(service); ok {
 			e.ServerName = name
 			rules.add(e)
