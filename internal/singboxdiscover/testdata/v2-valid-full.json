@@ -9,10 +9,10 @@
       "tag": "vless-31001",
       "line_uuid": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
       "line_hash_id": "line_0123456789abcdef01234567",
-      "comment": "hk hub fan-out to qqpw",
+      "comment": "hk hub fan-out to queue",
       "chain": {
         "downstream_line_uuid": "1eec4b5a-9c2f-4a1b-8d3e-5f6a7b8c9d0e",
-        "downstream_node": "qqpw"
+        "downstream_node": "queue"
       }
     },
     {

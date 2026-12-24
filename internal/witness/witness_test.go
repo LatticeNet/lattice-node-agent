@@ -78,7 +78,7 @@ func (f fakePusher) Push(ctx context.Context, _ Config, p Push) string {
 func testConfig() Config {
 	return Config{
 		Version:           ConfigVersion,
-		NodeName:          "[cd]-gomami-jpn-pulse-nano",
+		NodeName:          "[team-a]-gate-jpn-light-nano",
 		HealthURL:         "https://lattice.example.org/readyz",
 		ReferenceURLs:     []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://www.google.com/generate_204"},
 		BarkURL:           "http://127.0.0.1:8080",
@@ -161,7 +161,7 @@ func TestPushesOnceAfterTheHoldAndNeverAgainWhileDown(t *testing.T) {
 	if p.Level != "critical" || p.Title != "Lattice control plane not ready" {
 		t.Fatalf("down push = %+v", p)
 	}
-	for _, want := range []string{"[cd]-gomami-jpn-pulse-nano", "lattice.example.org", "answered without reporting ready for about 3 min", "http 502", "7 checks", "own network is up", "first failed check 2026-10-03 03:03:00 UTC by this node's clock"} {
+	for _, want := range []string{"[team-a]-gate-jpn-light-nano", "lattice.example.org", "answered without reporting ready for about 3 min", "http 502", "7 checks", "own network is up", "first failed check 2026-10-03 03:03:00 UTC by this node's clock"} {
 		if !strings.Contains(p.Body, want) {
 			t.Fatalf("down body %q lacks %q", p.Body, want)
 		}

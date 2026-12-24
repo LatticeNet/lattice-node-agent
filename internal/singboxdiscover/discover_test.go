@@ -129,7 +129,7 @@ func TestDiscoverFallsBackToRuntimeConfigDirectory(t *testing.T) {
 	files := map[string]string{
 		"/etc/sing-box/config.json": `{"log":{},"outbounds":[]}`,
 		"/etc/sing-box/conf/routes.json": `{
-			"route":{"rules":[{"inbound":["VLESS-REALITY-31001.json"],"action":"route","outbound":"[openjobs]-qqpw-vds1-vless"}]}
+			"route":{"rules":[{"inbound":["VLESS-REALITY-31001.json"],"action":"route","outbound":"[workshop]-queue-vds1-vless"}]}
 		}`,
 		"/etc/sing-box/conf/VLESS-REALITY-31001.json": `{
 			"inbounds":[{
@@ -148,7 +148,7 @@ func TestDiscoverFallsBackToRuntimeConfigDirectory(t *testing.T) {
 		}`,
 	}
 	src := Source{
-		Addr: "64.186.227.5",
+		Addr: "192.0.2.117",
 		runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			if args[len(args)-1] == "list" {
 				return nil, errors.New("sing-box: unknown flag --json")
@@ -170,10 +170,10 @@ func TestDiscoverFallsBackToRuntimeConfigDirectory(t *testing.T) {
 		t.Fatalf("unexpected inventory: %+v", inv)
 	}
 	n := inv.Nodes[0]
-	if n.Name != "VLESS-REALITY-31001.json" || n.Protocol != "vless" || n.Network != "reality" || n.Port != "31001" || n.Address != "64.186.227.5" || n.SNI != "www.cloudflare.com" {
+	if n.Name != "VLESS-REALITY-31001.json" || n.Protocol != "vless" || n.Network != "reality" || n.Port != "31001" || n.Address != "192.0.2.117" || n.SNI != "www.cloudflare.com" {
 		t.Fatalf("runtime node parse wrong: %+v", n)
 	}
-	if n.ListenHost != "::" || n.OutboundRef != "[openjobs]-qqpw-vds1-vless" || !n.UserKnown || n.UserCount != 1 {
+	if n.ListenHost != "::" || n.OutboundRef != "[workshop]-queue-vds1-vless" || !n.UserKnown || n.UserCount != 1 {
 		t.Fatalf("runtime enrichment wrong: %+v", n)
 	}
 	if n.LineID != "line-uuid-a" || n.NodeIdentityUUID != "node-uuid-a" {
@@ -426,7 +426,7 @@ func TestDiscoverAppliesSidecarV2Minimal(t *testing.T) {
 		runner:       listOnlyRunner(t, listJSON),
 		runtimeFiles: func() []string { return nil },
 	}
-	inv, err := Discover(context.Background(), src, "node-aaitr")
+	inv, err := Discover(context.Background(), src, "node-cache")
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -576,7 +576,7 @@ func TestPrimaryPathEnrichesFromInspect(t *testing.T) {
 		// resolves the tag to the downstream server:port.
 		"/etc/sing-box/config.json": `{
 			"inbounds":[],
-			"outbounds":[{"tag":"[openjobs]-qqpw-vds1-vless","type":"vless","server":"198.51.100.9","server_port":443}]
+			"outbounds":[{"tag":"[workshop]-queue-vds1-vless","type":"vless","server":"198.51.100.9","server_port":443}]
 		}`,
 	}
 	src := Source{
@@ -599,7 +599,7 @@ func TestPrimaryPathEnrichesFromInspect(t *testing.T) {
 					"listen_host":"::",
 					"listen_port":31001,
 					"users":[{"name":"u_0123456789abcdef","uuid":"redacted"},{"name":"u_fedcba9876543210","uuid":"redacted"}],
-					"outbound":{"tag":"[openjobs]-qqpw-vds1-vless","protocol":"vless"},
+					"outbound":{"tag":"[workshop]-queue-vds1-vless","protocol":"vless"},
 					"metadata":{"line_id":"line-uuid-a","node_uuid":"node-uuid-a"}
 				}}`), nil
 			}
@@ -616,7 +616,7 @@ func TestPrimaryPathEnrichesFromInspect(t *testing.T) {
 		t.Fatalf("unexpected inventory: %+v", inv)
 	}
 	n := inv.Nodes[0]
-	if n.OutboundRef != "[openjobs]-qqpw-vds1-vless" || n.OutboundType != "vless" {
+	if n.OutboundRef != "[workshop]-queue-vds1-vless" || n.OutboundType != "vless" {
 		t.Fatalf("inspect outbound enrichment wrong: %+v", n)
 	}
 	if n.OutboundServer != "198.51.100.9" || n.OutboundPort != "443" {
@@ -776,7 +776,7 @@ func TestApplyNodeEndpoints(t *testing.T) {
 	  "schema": "lattice.node-endpoints.v1",
 	  "network": "nat",
 	  "public_host": "jp.nat.example.org",
-	  "provider_edge": "nat-jp-3h8e.aproxy.top",
+	  "provider_edge": "nat-jp-3h8e.example.net",
 	  "inbounds": [
 	    {"tag": "VLESS-REALITY-488.json", "listen_port": 488, "public_port": 50100},
 	    {"tag": "Hysteria2-7890.json", "listen_port": 7890, "public_port": 50101,
@@ -799,8 +799,8 @@ func TestApplyNodeEndpoints(t *testing.T) {
 	}
 	// A relay names the provider edge as its outbound server, never the node's
 	// own public host, so losing this loses the chain into this node.
-	if inv.ProviderEdge != "nat-jp-3h8e.aproxy.top" {
-		t.Fatalf("provider edge = %q, want nat-jp-3h8e.aproxy.top", inv.ProviderEdge)
+	if inv.ProviderEdge != "nat-jp-3h8e.example.net" {
+		t.Fatalf("provider edge = %q, want nat-jp-3h8e.example.net", inv.ProviderEdge)
 	}
 	if got := inv.Nodes[0].PublicPort; got != "50100" {
 		t.Fatalf("public port = %q, want 50100", got)
@@ -933,12 +933,12 @@ func TestCrossFileRouteRuleBeatsInspectDirect(t *testing.T) {
 		}`,
 		// The shared fragment that actually routes it out to a relay.
 		"/etc/sing-box/conf/home_outbounds_route.vless.json": `{
-			"route":{"rules":[{"inbound":["VLESS-REALITY-31009.json"],"outbound":"[openjobs]-vircs-us-ca-home-vless"}]},
-			"outbounds":[{"tag":"[openjobs]-vircs-us-ca-home-vless","type":"vless","server":"12.22.163.232","server_port":57289}]
+			"route":{"rules":[{"inbound":["VLESS-REALITY-31009.json"],"outbound":"[workshop]-store-us-ca-home-vless"}]},
+			"outbounds":[{"tag":"[workshop]-store-us-ca-home-vless","type":"vless","server":"192.0.2.101","server_port":57289}]
 		}`,
 	}
 	src := Source{
-		Addr: "103.112.1.30",
+		Addr: "192.0.2.107",
 		runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			last := args[len(args)-1]
 			switch last {
@@ -976,13 +976,13 @@ func TestCrossFileRouteRuleBeatsInspectDirect(t *testing.T) {
 		t.Fatalf("unexpected inventory: %+v", inv)
 	}
 	n := inv.Nodes[0]
-	if n.OutboundRef != "[openjobs]-vircs-us-ca-home-vless" {
+	if n.OutboundRef != "[workshop]-store-us-ca-home-vless" {
 		t.Fatalf("cross-file route rule must beat the inspect answer, got %q: %+v", n.OutboundRef, n)
 	}
 	if n.OutboundType != "vless" {
 		t.Fatalf("outbound type must be re-derived from the corrected ref, got %q: %+v", n.OutboundType, n)
 	}
-	if n.OutboundServer != "12.22.163.232" || n.OutboundPort != "57289" {
+	if n.OutboundServer != "192.0.2.101" || n.OutboundPort != "57289" {
 		t.Fatalf("downstream must resolve from the fragment: %+v", n)
 	}
 }
@@ -997,7 +997,7 @@ func TestNoRouteRuleLeavesInspectAnswerAlone(t *testing.T) {
 		}`,
 	}
 	src := Source{
-		Addr: "108.195.128.236",
+		Addr: "192.0.2.106",
 		runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			last := args[len(args)-1]
 			switch last {
@@ -1034,7 +1034,7 @@ func TestNoRouteRuleLeavesInspectAnswerAlone(t *testing.T) {
 // it. The lines it declares still arrive from `sb --json list`, so the box
 // looks healthy while one relay quietly has no downstream.
 //
-// This mirrors dmit-eb-wee, where the inbound tag inside the config is also not
+// This mirrors door-lb-two, where the inbound tag inside the config is also not
 // the file name, so the line is named by file while the rule is written against
 // the tag.
 func TestScalarRouteInboundStillYieldsTheDownstream(t *testing.T) {
@@ -1042,19 +1042,19 @@ func TestScalarRouteInboundStillYieldsTheDownstream(t *testing.T) {
 		name    string
 		inbound string
 	}{
-		{"scalar", `"inbound-for-aaitr-frontier-nat-vless-7899"`},
-		{"list", `["inbound-for-aaitr-frontier-nat-vless-7899"]`},
+		{"scalar", `"inbound-for-cache-fiber-nat-vless-7899"`},
+		{"list", `["inbound-for-cache-fiber-nat-vless-7899"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{
 				"/etc/sing-box/conf/VLESS-REALITY-17893.json": `{
-					"inbounds":[{"tag":"inbound-for-aaitr-frontier-nat-vless-7899","type":"vless","listen":"::","listen_port":17893}],
-					"outbounds":[{"tag":"out-to-aaitr-frontier-nat-vless-7899","type":"vless","server":"nat-us-28tz.aproxy.top","server_port":25499}],
-					"route":{"rules":[{"inbound":` + tc.inbound + `,"outbound":"out-to-aaitr-frontier-nat-vless-7899"}]}
+					"inbounds":[{"tag":"inbound-for-cache-fiber-nat-vless-7899","type":"vless","listen":"::","listen_port":17893}],
+					"outbounds":[{"tag":"out-to-cache-fiber-nat-vless-7899","type":"vless","server":"nat-us-28tz.example.net","server_port":25499}],
+					"route":{"rules":[{"inbound":` + tc.inbound + `,"outbound":"out-to-cache-fiber-nat-vless-7899"}]}
 				}`,
 			}
 			src := Source{
-				Addr: "154.17.233.187",
+				Addr: "192.0.2.116",
 				runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 					last := args[len(args)-1]
 					switch last {
@@ -1064,22 +1064,22 @@ func TestScalarRouteInboundStillYieldsTheDownstream(t *testing.T) {
 						return []byte(`{}`), nil
 					}
 					if len(args) >= 2 && args[len(args)-2] == "inspect" {
-						return []byte(`{"ok":true,"line":{"core":"sing-box","tag":"inbound-for-aaitr-frontier-nat-vless-7899","type":"vless","listen_port":17893,"outbound":{"tag":"out-to-aaitr-frontier-nat-vless-7899","protocol":"vless"}}}`), nil
+						return []byte(`{"ok":true,"line":{"core":"sing-box","tag":"inbound-for-cache-fiber-nat-vless-7899","type":"vless","listen_port":17893,"outbound":{"tag":"out-to-cache-fiber-nat-vless-7899","protocol":"vless"}}}`), nil
 					}
 					return nil, errors.New("unexpected: " + strings.Join(args, " "))
 				},
 				runtimeFiles: func() []string { return []string{"/etc/sing-box/conf/VLESS-REALITY-17893.json"} },
 				readFile:     func(p string) ([]byte, error) { return []byte(files[p]), nil },
 			}
-			inv, err := Discover(context.Background(), src, "eb-wee")
+			inv, err := Discover(context.Background(), src, "lb-two")
 			if err != nil {
 				t.Fatalf("Discover: %v", err)
 			}
 			n := inv.Nodes[0]
-			if n.OutboundServer != "nat-us-28tz.aproxy.top" || n.OutboundPort != "25499" {
+			if n.OutboundServer != "nat-us-28tz.example.net" || n.OutboundPort != "25499" {
 				t.Fatalf("downstream unresolved: server=%q port=%q (whole file likely dropped)", n.OutboundServer, n.OutboundPort)
 			}
-			if n.OutboundRef != "out-to-aaitr-frontier-nat-vless-7899" {
+			if n.OutboundRef != "out-to-cache-fiber-nat-vless-7899" {
 				t.Fatalf("outbound ref = %q", n.OutboundRef)
 			}
 		})
@@ -1090,8 +1090,8 @@ func TestDiscoverEnrichesAuthUserMultiOutboundFanout(t *testing.T) {
 	files := map[string]string{
 		"/etc/sing-box/conf/outbounds.json": `{
 			"outbounds":[
-				{"tag":"out-sg","type":"vless","server":"61.13.236.35","server_port":54101},
-				{"tag":"out-mys","type":"vless","server":"218.208.109.44","server_port":54102},
+				{"tag":"out-sg","type":"vless","server":"192.0.2.104","server_port":54101},
+				{"tag":"out-mys","type":"vless","server":"192.0.2.120","server_port":54102},
 				{"tag":"direct","type":"direct"}
 			]
 		}`,
@@ -1108,7 +1108,7 @@ func TestDiscoverEnrichesAuthUserMultiOutboundFanout(t *testing.T) {
 		}`,
 	}
 	src := Source{
-		Addr: "64.186.230.101",
+		Addr: "192.0.2.115",
 		runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			switch args[len(args)-1] {
 			case "list":
@@ -1128,7 +1128,7 @@ func TestDiscoverEnrichesAuthUserMultiOutboundFanout(t *testing.T) {
 			return nil, os.ErrNotExist
 		},
 	}
-	inv, err := Discover(context.Background(), src, "dmit-1")
+	inv, err := Discover(context.Background(), src, "door-1")
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -1136,11 +1136,11 @@ func TestDiscoverEnrichesAuthUserMultiOutboundFanout(t *testing.T) {
 		t.Fatalf("nodes = %+v", inv.Nodes)
 	}
 	n := inv.Nodes[0]
-	if n.OutboundRef != "out-sg" || n.OutboundServer != "61.13.236.35" || n.OutboundPort != "54101" {
+	if n.OutboundRef != "out-sg" || n.OutboundServer != "192.0.2.104" || n.OutboundPort != "54101" {
 		t.Fatalf("primary fanout target not promoted over direct: %+v", n)
 	}
 	raw := n.Metadata[singBoxDownstreamsMetaKey]
-	if !strings.Contains(raw, "61.13.236.35") || !strings.Contains(raw, "218.208.109.44") || strings.Contains(raw, `"direct"`) {
+	if !strings.Contains(raw, "192.0.2.104") || !strings.Contains(raw, "192.0.2.120") || strings.Contains(raw, `"direct"`) {
 		t.Fatalf("unexpected downstream_targets metadata: %s", raw)
 	}
 }

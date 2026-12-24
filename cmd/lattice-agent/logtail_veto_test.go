@@ -80,7 +80,7 @@ func TestLogPathPolicyRefusesWhatItCannotVouchFor(t *testing.T) {
 		t.Fatalf("a log that does not exist yet is judged when it appears, not refused: %v", err)
 	}
 	for path, reason := range map[string]string{
-		"singbox://legend-sg":                              outsideAllowlist,
+		"singbox://origin-sg":                              outsideAllowlist,
 		"singbox://../../etc/shadow":                       outsideAllowlist,
 		"agent-debug://node-a":                             outsideAllowlist,
 		"unknown://x":                                      outsideAllowlist,

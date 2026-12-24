@@ -230,14 +230,14 @@ func exitNosniffLines() []singboxlog.Line {
 			Event: singboxlog.EventDNS, DNSDomain: "example.com",
 			Raw: "[3281277749 100ms] dns: exchanged example.com NOERROR 105"},
 		{Level: "debug", LogID: 3281277749, ElapsedMS: 100, Tag: "dns", TagKind: singboxlog.TagDNS,
-			Event: singboxlog.EventDNS, DNSDomain: "example.com.", DNSResult: []string{"172.66.147.243"},
-			Raw: "[3281277749 100ms] dns: exchanged A example.com. 105 IN A 172.66.147.243"},
+			Event: singboxlog.EventDNS, DNSDomain: "example.com.", DNSResult: []string{"192.0.2.143"},
+			Raw: "[3281277749 100ms] dns: exchanged A example.com. 105 IN A 192.0.2.143"},
 		{Level: "debug", LogID: 3281277749, ElapsedMS: 100, Tag: "dns", TagKind: singboxlog.TagDNS,
-			Event: singboxlog.EventDNS, DNSDomain: "example.com.", DNSResult: []string{"104.20.23.154"},
-			Raw: "[3281277749 100ms] dns: exchanged A example.com. 105 IN A 104.20.23.154"},
+			Event: singboxlog.EventDNS, DNSDomain: "example.com.", DNSResult: []string{"192.0.2.154"},
+			Raw: "[3281277749 100ms] dns: exchanged A example.com. 105 IN A 192.0.2.154"},
 		{Level: "debug", LogID: 3281277749, ElapsedMS: 100, Tag: "dns", TagKind: singboxlog.TagDNS,
-			Event: singboxlog.EventDNS, DNSDomain: "example.com", DNSResult: []string{"172.66.147.243", "104.20.23.154"},
-			Raw: "[3281277749 100ms] dns: lookup succeed for example.com: 172.66.147.243 104.20.23.154"},
+			Event: singboxlog.EventDNS, DNSDomain: "example.com", DNSResult: []string{"192.0.2.143", "192.0.2.154"},
+			Raw: "[3281277749 100ms] dns: lookup succeed for example.com: 192.0.2.143 192.0.2.154"},
 		{Level: "trace", LogID: 3281277749, ElapsedMS: 1400, Tag: "connection", TagKind: singboxlog.TagConnection,
 			Event: singboxlog.EventClosed, Direction: singboxlog.DirectionDownload,
 			Raw: "[3281277749 1.4s] connection: connection download closed"},
@@ -392,7 +392,7 @@ func TestFixtureExitNosniff(t *testing.T) {
 			outbound: "direct-out", reason: model.CloseDialFailed,
 			closeErr:  "dial tcp 127.0.0.1:19999: connect: connection refused",
 			startedAt: fixtureBase.Add(2 * time.Second)},
-		{logID: 3281277749, user: userExit, userKind: model.UserKindManaged, dstHost: "example.com", dstPort: 443, dstIP: "172.66.147.243",
+		{logID: 3281277749, user: userExit, userKind: model.UserKindManaged, dstHost: "example.com", dstPort: 443, dstIP: "192.0.2.143",
 			outbound: "direct-out", reason: model.CloseEOF, durationMS: 1400, startedAt: fixtureBase.Add(3 * time.Second)},
 	})
 
@@ -538,7 +538,7 @@ func TestFixturesAtDebugSubscriptionProduceTheSameRecords(t *testing.T) {
 				outbound: "direct-out", reason: model.CloseEOF, durationMS: 5, startedAt: fixtureBase},
 			{logID: 228733835, user: userExit, userKind: model.UserKindManaged, dstHost: "localhost", dstPort: 18081, dstIP: "127.0.0.1",
 				outbound: "direct-out", reason: model.CloseEOF, durationMS: 2, startedAt: fixtureBase.Add(time.Second)},
-			{logID: 3281277749, user: userExit, userKind: model.UserKindManaged, dstHost: "example.com", dstPort: 443, dstIP: "172.66.147.243",
+			{logID: 3281277749, user: userExit, userKind: model.UserKindManaged, dstHost: "example.com", dstPort: 443, dstIP: "192.0.2.143",
 				outbound: "direct-out", reason: model.CloseEOF, durationMS: 1400, startedAt: fixtureBase.Add(3 * time.Second)},
 		})
 		if s := a.Stats(); s.Open != 0 || s.Emitted != 4 || s.Orphaned != 0 {

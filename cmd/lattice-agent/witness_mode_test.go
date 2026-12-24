@@ -126,7 +126,7 @@ func TestWitnessCheckValidatesWithoutPrintingTheKey(t *testing.T) {
 	}
 	cfg := witness.Config{
 		Version:           witness.ConfigVersion,
-		NodeName:          "[cd]-gomami-jpn-pulse-nano",
+		NodeName:          "[team-a]-gate-jpn-light-nano",
 		HealthURL:         "https://lattice.example.org/readyz",
 		ReferenceURLs:     []string{"https://www.cloudflare.com/cdn-cgi/trace"},
 		BarkURL:           "http://127.0.0.1:8080",

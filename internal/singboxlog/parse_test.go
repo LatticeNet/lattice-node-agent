@@ -286,14 +286,14 @@ func TestParsePayload(t *testing.T) {
 		{
 			name:    "dns lookup succeed",
 			level:   "debug",
-			payload: `[3281277749 100ms] dns: lookup succeed for example.com: 172.66.147.243 104.20.23.154`,
+			payload: `[3281277749 100ms] dns: lookup succeed for example.com: 192.0.2.143 192.0.2.154`,
 			want: Line{
 				LogID: 3281277749, HasLogID: true, ElapsedMS: 100,
 				Tag: "dns", TagKind: TagDNS,
 				Event:     EventDNS,
-				Message:   "lookup succeed for example.com: 172.66.147.243 104.20.23.154",
+				Message:   "lookup succeed for example.com: 192.0.2.143 192.0.2.154",
 				DNSDomain: "example.com",
-				DNSResult: []string{"172.66.147.243", "104.20.23.154"},
+				DNSResult: []string{"192.0.2.143", "192.0.2.154"},
 			},
 		},
 		{

@@ -1531,7 +1531,7 @@ const singBoxDownstreamsMetaKey = "downstream_targets"
 // singBoxInboundDownstreams collects every remote outbound target reachable
 // from each inbound tag (either directly via `inbound` rules or via `auth_user`
 // fan-out rules matching users declared on that inbound). This lets multi-exit
-// relay hubs (such as Metix relays and cd entry hubs) project all downstream
+// relay hubs (such as Team-B relays and team-a entry hubs) project all downstream
 // jump edges onto the topology graph without mutating single-outbound lines.
 func singBoxInboundDownstreams(configs []singBoxRuntimeConfigFile, outboundMap map[string]singBoxRuntimeOutbound) (byInboundTag map[string][]singBoxDownstreamTarget, byFileBase map[string][]singBoxDownstreamTarget) {
 	byInboundTag = map[string][]singBoxDownstreamTarget{}
