@@ -93,6 +93,7 @@ type Roster struct {
 	Docker    DockerFetcher
 	DockerDir string // default /var/lib/docker/containers
 
+	connUntil map[localConnection]time.Time
 	udpSince  map[string]time.Time
 	lastPIDs  map[int]string       // executable by pid, one scan ago
 	hadDocker bool                 // a daemon with its data elsewhere
@@ -193,9 +194,31 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		}
 	}
 	r.udpSince = held
-	if established, err := cache.Run(ctx, ss, "-tnpH", "state", "established"); err == nil {
+	// Filter before the runner's 1 MiB limit. Older ss versions may not
+	// understand the filter; the parser still checks both addresses.
+	established, err := cache.Run(ctx, ss, "-tnpH", "state", "established", "dst", "127.0.0.0/8", "or", "dst", "[::1]", "or", "dst", "[::ffff:127.0.0.0]/104")
+	if err != nil {
+		established, err = cache.Run(ctx, ss, "-tnpH", "state", "established")
+	}
+	if err == nil {
 		v.readConnections(established, holders)
 	}
+	// Keep recent observations through brief gaps without extending their
+	// expiry on a missed scan. Current observations take priority at the cap.
+	until := make(map[localConnection]time.Time, len(v.connections))
+	for _, c := range v.connections {
+		until[c] = at.Add(rosterTTL)
+	}
+	for c, end := range r.connUntil {
+		if len(until) == maxLinks {
+			break
+		}
+		if _, current := until[c]; !current && at.Before(end) && end.Sub(at) <= rosterTTL {
+			until[c] = end
+			v.connections = append(v.connections, c)
+		}
+	}
+	r.connUntil = until
 	return v, nil
 }
 

@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"iter"
 	"net"
 	"net/netip"
-	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -114,10 +111,14 @@ func splitHostPortDefault(raw string, defaultPort int) (string, int, bool) {
 // Only the authority is of interest. In particular, a colon in userinfo,
 // a path or a query must never be mistaken for the upstream port.
 func proxyAuthority(raw string) string {
+	at := strings.LastIndexByte(raw, '@')
 	if i := strings.IndexAny(raw, "/?#"); i >= 0 {
+		if at >= i {
+			return ""
+		} // malformed userinfo may span a delimiter
 		raw = raw[:i]
 	}
-	return raw[strings.LastIndexByte(raw, '@')+1:]
+	return raw[at+1:]
 }
 
 func listenAddress(raw string) string {
@@ -131,28 +132,58 @@ func listenAddress(raw string) string {
 	return ""
 }
 
-var (
-	realmListenRe = regexp.MustCompile(`(?i)^listen\s*=\s*"([^"]+)"`)
-	realmRemoteRe = regexp.MustCompile(`(?i)^remote\s*=\s*"([^"]+)"`)
-)
-
 // ParseRealmForwardEdges parses TOML endpoint blocks into structural rules.
 func ParseRealmForwardEdges(raw []byte) []ProxyEdge {
+	edges, _ := parseRealmForwardEdges(raw)
+	return edges
+}
+
+func parseRealmForwardEdges(raw []byte) ([]ProxyEdge, bool) {
 	var rules proxyRules
-	var listen string
-	for line := range bytes.Lines(raw) {
-		line = bytes.TrimSpace(line)
-		if m := realmListenRe.FindSubmatch(line); m != nil {
-			listen = listenAddress(string(m[1]))
+	complete := true
+	var listen, remote string
+	flush := func() {
+		if listen == "" && remote == "" {
+			return
 		}
-		if m := realmRemoteRe.FindSubmatch(line); m != nil {
-			if host, port, ok := splitHostPortDefault(string(m[1]), 0); ok {
-				rules.add(ProxyEdge{SourceAddr: listen, TargetHost: host, TargetPort: port, Proto: "tcp"})
+		host, port, ok := splitHostPortDefault(remote, 0)
+		if !ok || listen == "" {
+			complete = false
+		}
+		if ok {
+			rules.add(ProxyEdge{SourceAddr: listen, TargetHost: host, TargetPort: port, Proto: "tcp"})
+		}
+		listen, remote = "", ""
+	}
+	for line := range bytes.Lines(raw) {
+		line, _, _ = bytes.Cut(line, []byte("#"))
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, []byte("[")) {
+			flush()
+			continue
+		}
+		key, value, _ := bytes.Cut(line, []byte("="))
+		field := string(bytes.TrimSpace(key))
+		if field != "listen" && field != "remote" {
+			continue
+		}
+		value = bytes.TrimSpace(value)
+		if len(value) < 2 || (value[0] != '\'' && value[0] != '"') || value[0] != value[len(value)-1] {
+			complete = false
+			continue
+		}
+		v := string(value[1 : len(value)-1])
+		if field == "listen" {
+			listen = listenAddress(v)
+			if listen == "" || listen != v {
+				complete = false
 			}
-			listen = ""
+		} else {
+			remote = v
 		}
 	}
-	return rules.sorted()
+	flush()
+	return rules.sorted(), complete && len(rules.edges) < maxParsedRules
 }
 
 // FrontConfigs reads the configuration of the forwarders on the host. Only
@@ -169,19 +200,28 @@ var (
 	cloudflaredConfigGlobs = []string{"/etc/cloudflared/config.yml", "/etc/cloudflared/config.yaml", "/root/.cloudflared/config.yml", "/root/.cloudflared/config.yaml"}
 )
 
-// Config globs can also match keys, devices or oversized files. Only a
-// successfully inspected file counts towards a front's coverage.
-func (f FrontConfigs) read(files *hostFiles, globs []string) iter.Seq[[]byte] {
-	return func(yield func([]byte) bool) {
-		for _, pattern := range globs {
-			names, _ := files.glob(pattern)
-			for _, name := range names {
-				if raw, err := files.read(name, maxFrontConfigBytes); err == nil && !yield(raw) {
-					return
-				}
+// Inspect one file at a time. Keep partial results on an error, but never
+// use the absence of a rule as evidence when any part of the scan was lost.
+func (f FrontConfigs) read(files *hostFiles, globs []string, inspect func([]byte) bool) (int, bool) {
+	count, complete := 0, true
+	for _, pattern := range globs {
+		names, err := files.glob(pattern)
+		if err != nil {
+			complete = false
+		}
+		for _, name := range names {
+			raw, err := files.read(name, maxFrontConfigBytes)
+			if err != nil {
+				complete = false
+				continue
+			}
+			count++
+			if !inspect(raw) {
+				complete = false
 			}
 		}
 	}
+	return count, complete && count > 0
 }
 
 type forwardRule struct {
@@ -242,60 +282,84 @@ func (f FrontConfigs) collect(ctx context.Context, b *serviceBatch, view *hostVi
 	for _, front := range []struct {
 		exe, rel string
 		globs    []string
-		parse    func([]byte) []ProxyEdge
+		parse    func([]byte) ([]ProxyEdge, bool)
 	}{
 		{"nginx", "proxies_to", nginxConfigGlobs, nil},
-		{"realm", "forwards_to", realmConfigGlobs, ParseRealmForwardEdges},
-		{"caddy", "proxies_to", caddyConfigGlobs, ParseCaddyProxyEdges},
-		{"cloudflared", "proxies_to", cloudflaredConfigGlobs, ParseCloudflaredEdges},
+		{"realm", "forwards_to", realmConfigGlobs, parseRealmForwardEdges},
+		{"caddy", "proxies_to", caddyConfigGlobs, parseCaddyProxyEdges},
+		{"cloudflared", "proxies_to", cloudflaredConfigGlobs, nil},
 	} {
 		s := b.front(view, front.exe)
 		if s == nil {
 			continue
 		}
-		configs := f.read(files, front.globs)
-		if front.exe == "nginx" {
+		var tunnel string
+		firstCount, firstComplete := 0, true
+		switch front.exe {
+		case "nginx":
 			// A proxy may name an upstream defined in a later file.
-			nginx := slices.Collect(configs)
 			upstreams := map[string][]nginxUpstreamTarget{}
-			for _, raw := range nginx {
-				parseNginxUpstreams(raw, upstreams)
+			firstCount, firstComplete = f.read(files, front.globs, func(raw []byte) bool { return parseNginxUpstreams(raw, upstreams) })
+			front.parse = func(raw []byte) ([]ProxyEdge, bool) { return parseNginxProxyEdgesWithUpstreams(raw, upstreams) }
+		case "cloudflared":
+			front.parse = func(raw []byte) ([]ProxyEdge, bool) {
+				edges, id, ok := parseCloudflaredEdges(raw)
+				tunnel = id
+				return edges, ok
 			}
-			front.parse = func(raw []byte) []ProxyEdge { return parseNginxProxyEdgesWithUpstreams(raw, upstreams) }
-			configs = slices.Values(nginx)
 		}
 		var rules proxyRules
-		for raw := range configs {
-			s.entity.Labels["fronts"] = "whole"
-			for _, e := range front.parse(raw) {
+		count, complete := f.read(files, front.globs, func(raw []byte) bool {
+			edges, ok := front.parse(raw)
+			for _, e := range edges {
 				rules.add(e)
 			}
+			return ok
+		})
+		if front.exe == "cloudflared" {
+			complete = complete && count == 1
+			if count == 1 && tunnel != "" {
+				s.entity.Labels["tunnel"] = tunnel
+			}
 		}
-		b.linkFront(s, front.rel, rules.sorted(), byPort)
+		if front.exe == "nginx" {
+			complete = complete && firstComplete && firstCount == count
+		}
+		if b.linkFront(s, front.rel, rules.sorted(), byPort) && complete && len(rules.edges) < maxParsedRules {
+			s.entity.Labels["fronts"] = "whole"
+		}
 	}
 }
 
-func (b *serviceBatch) linkFront(s *serviceRow, rel string, rules []ProxyEdge, byPort map[int]string) {
+func (b *serviceBatch) linkFront(s *serviceRow, rel string, rules []ProxyEdge, byPort map[int]string) bool {
+	complete := true
 	from := s.entity.ID
 	seen := map[ProxyEdge]bool{}
 	left := maxFactBytes - len(`{"rules":[]}`)
 	for _, e := range rules {
 		to := byPort[e.TargetPort]
 		port := strconv.Itoa(e.TargetPort)
-		if !isLoopbackHost(e.TargetHost) || to == "" {
+		if !isLoopbackHost(e.TargetHost) || to == "" || to == from {
 			if len(s.forwards) >= maxForwardRules {
+				complete = false
 				continue
 			}
-			rule := forwardRule{e.SourceAddr, e.ServerName, net.JoinHostPort(e.TargetHost, port), e.Proto}
+			target := e.TargetHost // empty for a front's own answer, "unix" for a socket
+			if e.TargetPort != 0 {
+				target = net.JoinHostPort(target, port)
+			}
+			rule := forwardRule{e.SourceAddr, e.ServerName, target, e.Proto}
 			raw, _ := json.Marshal(rule) // only strings
 			if len(raw)+1 <= left {
 				s.forwards = append(s.forwards, rule)
 				left -= len(raw) + 1
+			} else {
+				complete = false
 			}
 			continue
 		}
 		e.TargetHost = "" // localhost, ::1 and 127.0.0.1 give the same edge
-		if to == from || seen[e] || len(b.links) >= maxLinks {
+		if seen[e] || len(b.links) >= maxLinks {
 			continue
 		}
 		seen[e] = true
@@ -308,6 +372,7 @@ func (b *serviceBatch) linkFront(s *serviceRow, rel string, rules []ProxyEdge, b
 		}
 		b.links = append(b.links, model.GraphEdge{From: from, To: to, Rel: rel, Seq: len(b.links) + 1, Attrs: attrs})
 	}
+	return complete && len(b.links) < maxLinks && len(s.forwards) < maxForwardRules && left > 0
 }
 
 func isLoopbackHost(host string) bool {

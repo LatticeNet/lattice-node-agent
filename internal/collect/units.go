@@ -344,7 +344,7 @@ func (b *serviceBatch) batch() (model.FactBatch, error) {
 			listenBytes += len(p) + 3
 		}
 		if listenBytes > maxListenBytes {
-			s.listen = listenSet{Ports: []string{}, Published: s.listen.Published[:0], Truncated: true}
+			s.listen = listenSet{Ports: []string{}, Truncated: true}
 		}
 		b.out.Entities = append(b.out.Entities, s.entity)
 		b.out.Edges = append(b.out.Edges, model.GraphEdge{From: id, To: "node:" + b.out.NodeID, Rel: "runs_on"})
@@ -361,7 +361,7 @@ func (b *serviceBatch) batch() (model.FactBatch, error) {
 		for _, f := range facts {
 			raw, err := json.Marshal(f.value)
 			if f.key == "service.listen" && len(raw) > maxFactBytes {
-				s.listen.Published, s.listen.Truncated = s.listen.Published[:0], true
+				s.listen.Published, s.listen.Truncated = nil, true
 				raw, err = json.Marshal(s.listen)
 			}
 			if err != nil {

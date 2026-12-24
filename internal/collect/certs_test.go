@@ -1119,7 +1119,8 @@ func TestAnUnchangedHostKeepsOneHashPerHandshakePass(t *testing.T) {
 		}
 		attrs := batch.Edges[0].Attrs
 		within, err := strconv.Atoi(attrs["within_s"])
-		if err != nil || within < 1 || within > int(passBudget.Seconds()) || attrs["at"] != passAt.UTC().Format(time.RFC3339) {
+		end := h.certs.pass.at
+		if err != nil || within < 1 || within > int(passBudget.Seconds()) || !end.After(passAt) || end.Sub(passAt) > time.Duration(within)*time.Second || attrs["at"] != end.UTC().Format(time.RFC3339) {
 			t.Errorf("handshake time at %v: %+v", batchAt, attrs)
 		}
 	}

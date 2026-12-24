@@ -101,8 +101,13 @@ func (h *host) start(p fakeProcess) {
 
 func (h *host) run(_ context.Context, name string, args ...string) ([]byte, error) {
 	key := name
-	if name == "ss" && strings.Join(args, " ") == "-tnpH state established" {
-		key = "established"
+	if name == "ss" {
+		switch strings.Join(args, " ") {
+		case "-tnpH state established dst 127.0.0.0/8 or dst [::1] or dst [::ffff:127.0.0.0]/104":
+			key = "established"
+		case "-tnpH state established":
+			key = "fallback"
+		}
 	}
 	if name == "systemctl" {
 		key = args[0]
@@ -114,7 +119,7 @@ func (h *host) run(_ context.Context, name string, args ...string) ([]byte, erro
 	switch key {
 	case "ss":
 		return []byte(h.ss), nil
-	case "established":
+	case "established", "fallback":
 		return []byte(h.established), nil
 	case "list-units":
 		return []byte(h.list), nil
@@ -1034,6 +1039,31 @@ func TestABatchStaysBelowTheServersBodyLimit(t *testing.T) {
 	}
 }
 
+func TestTruncatedPublishedPortsAreUnknown(t *testing.T) {
+	b := newServiceBatch("node-1", "containers", scanTime)
+	var sockets []socket
+	for i := range maxListenRanges {
+		sockets = append(sockets, socket{"tcp", "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff", 20000 + 2*i})
+	}
+	listen := newListenSet(sockets, nil)
+	listen.Published = listen.Ports
+	for i := range 80 {
+		name := strconv.Itoa(i)
+		b.add(serviceID("node-1", "container", name), name, nil, serviceSpec{}, serviceState{}, listen)
+	}
+	batch, err := b.batch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := services(t, batch)
+	for _, name := range []string{"0", "79"} {
+		l := got[serviceID("node-1", "container", name)].listen
+		if !l.Truncated || l.Published != nil || (len(l.Ports) == 0) != (name == "79") {
+			t.Errorf("container %s: %d ports, published %#v, cut %v", name, len(l.Ports), l.Published, l.Truncated)
+		}
+	}
+}
+
 func TestConnectsToOnlyFromLoopbackClients(t *testing.T) {
 	h := newHost(t,
 		fakeProcess{pid: 10, exe: "/bin/client", cgroup: "/system.slice/client.service"},
@@ -1070,8 +1100,20 @@ ESTAB 0 0 [::1]:41002 [::1]:7002 users:(("client",pid=10,fd=5))
 			t.Errorf("unexpected link: %+v", l)
 		}
 	}
-	h.fail["established"] = errors.New("ss failed")
-	units, _, err, _ = h.scan(scanTime.Add(time.Minute))
+	if h.calls["fallback"] != 0 {
+		t.Error("unfiltered ss ran without a filter error")
+	}
+	want := hashOf(t, h, scanTime)
+	h.fail["established"] = errors.New("unsupported filter")
+	if got := hashOf(t, h, scanTime.Add(time.Minute)); got != want || h.calls["fallback"] != 1 {
+		t.Error("older ss should fall back to unfiltered output")
+	}
+	h.established = ""
+	if got := hashOf(t, h, scanTime.Add(5*time.Minute)); got != want {
+		t.Error("short gap changed the hash")
+	}
+	h.fail["fallback"] = errors.New("ss failed")
+	units, _, err, _ = h.scan(scanTime.Add(6 * time.Minute))
 	if err != nil || len(units) != 2 || len(units[client].links) != 0 {
 		t.Fatalf("failed established scan: %+v %v", units, err)
 	}

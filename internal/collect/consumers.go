@@ -218,7 +218,8 @@ func (p *passPlan) ask(address, name string) {
 // that is known until the next pass replaces it.
 type consumerPass struct {
 	key       string
-	at        time.Time
+	started   time.Time // scheduling stays relative to the start of the pass
+	at        time.Time // upper end of the observation window
 	withinSec int
 	owners    map[string]string
 	files     map[string]bool                 // what the lineages' files were when it began
@@ -237,7 +238,7 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 		perHandshake = handshakeTimeout
 	}
 	started := time.Now()
-	result := &consumerPass{key: plan.key, at: at, owners: plan.owners, files: plan.files, leaves: make(map[string]map[string]*certLeaf, len(plan.asks))}
+	result := &consumerPass{key: plan.key, started: at, owners: plan.owners, files: plan.files, leaves: make(map[string]map[string]*certLeaf, len(plan.asks))}
 	var mu sync.Mutex
 	var workers sync.WaitGroup
 	queue := make(chan string)
@@ -286,7 +287,9 @@ func (c *CertCollector) runPass(ctx context.Context, plan passPlan, at time.Time
 	}
 	close(queue)
 	workers.Wait()
-	result.withinSec = 1 + int(time.Since(started)/time.Second)
+	elapsed := time.Since(started)
+	result.at = at.Add(elapsed).UTC()
+	result.withinSec = 1 + int(elapsed/time.Second)
 	return result
 }
 

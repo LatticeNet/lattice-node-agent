@@ -256,7 +256,7 @@ func (c *CertCollector) look(ctx context.Context, plan passPlan, at time.Time) *
 	c.mu.Lock()
 	due := c.pass == nil
 	if !due {
-		age := at.Sub(c.pass.at) // negative after the clock was set back
+		age := at.Sub(c.pass.started) // negative after the clock was set back
 		due = age < 0 || age >= handshakeEvery || (c.pass.key != plan.key && age >= passGap)
 	}
 	if due && c.running == nil {
