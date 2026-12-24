@@ -45,6 +45,7 @@ const (
 var (
 	trialIDPattern     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 	trialReasonPattern = regexp.MustCompile(`^[a-z0-9_]{0,40}$`)
+	trialUnitPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,128}\.service$`)
 )
 
 // UnitsCollector reports every systemd service that runs, has failed, is
@@ -116,19 +117,23 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 		exeOf[p.pid] = p.exe
 	}
 
-	// The watchdog can revert a trial while systemctl's answer is cached.
-	statusDir, err := os.OpenRoot(cmp.Or(c.TrialStatusDir, "/run/lattice-trials/status"))
+	// The watchdog can revert a trial while systemctl's answer is cached, or
+	// remove a transient /run unit file completely on revert.
+	statusPath := cmp.Or(c.TrialStatusDir, "/run/lattice-trials/status")
+	statusDir, err := os.OpenRoot(statusPath)
 	if err == nil {
 		defer statusDir.Close()
 	}
 	b := newServiceBatch(nodeID, c.Name(), at)
+	seenUnits := make(map[string]bool, len(c.units))
 	for _, u := range c.units {
+		seenUnits[u.name] = true
 		state := serviceState{Active: u.active, Sub: u.sub, Result: u.result, Restarts: roughly(u.restarts), Since: u.since, Trial: u.trial}
 		if statusDir != nil {
 			state.readTrialStatus(statusDir, u.name)
 		}
 		// A revert can leave a previously disabled package unit inactive.
-		if !u.reported() && state.TrialID == "" && !state.Trial {
+		if !u.reported() && state.TrialID == "" {
 			continue
 		}
 		o := owner{kind: ownerUnit, name: u.name}
@@ -140,6 +145,24 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 			map[string]string{"supervisor": "systemd", "unit": u.name, "origin": u.origin, "exe": exe},
 			serviceSpec{Supervisor: "systemd", Origin: u.origin, Enabled: u.enabled, Type: u.typ},
 			state, view.listening(o))
+	}
+	if statusDir != nil {
+		entries, _ := os.ReadDir(statusPath)
+		for _, e := range entries[:min(len(entries), 64)] {
+			unit, ok := strings.CutSuffix(e.Name(), ".json")
+			if !ok || seenUnits[unit] || !trialUnitPattern.MatchString(unit) {
+				continue
+			}
+			state := serviceState{Active: "inactive", Sub: "dead"}
+			state.readTrialStatus(statusDir, unit)
+			if state.TrialID == "" {
+				continue
+			}
+			b.add(serviceID(nodeID, "systemd", unit), unit,
+				map[string]string{"supervisor": "systemd", "unit": unit},
+				serviceSpec{Supervisor: "systemd"},
+				state, listenSet{})
+		}
 	}
 	// Only a socket unit whose service is not running leaves systemd itself
 	// holding a port.

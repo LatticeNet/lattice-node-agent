@@ -130,6 +130,31 @@ func TestUnitsCollectorRevertedDisabledUnit(t *testing.T) {
 	}
 }
 
+func TestUnitsCollectorRevertedTransientUnitRemovedFromSystemd(t *testing.T) {
+	h := newHost(t)
+	h.units.TrialStatusDir = t.TempDir()
+	h.list = "sshd.service loaded active running"
+	h.show = shown("sshd.service", "active", "running", "/usr/lib/systemd/system/sshd.service")
+	if err := os.WriteFile(filepath.Join(h.units.TrialStatusDir, "transient-app.service.json"), []byte(`{"trial_id":"tr_1","state":"reverted","reason":"deadline_expired"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := h.units.Collect(t.Context(), "node-1", scanTime, NewCommandCache(h.run))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	for _, fact := range batch.Facts {
+		if fact.Entity == "service:node-1/systemd/transient-app.service" && fact.Key == "service.state" {
+			if err := json.Unmarshal(fact.Value, &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got["trial_id"] != "tr_1" || got["trial_state"] != "reverted" || got["trial_reason"] != "deadline_expired" || got["active"] != "inactive" {
+		t.Fatalf("lost status after transient unit removal: %v", got)
+	}
+}
+
 func TestUnitsCollectorTrialStatusStaysLocal(t *testing.T) {
 	for _, unit := range []string{"../demo.service", "link.service", "nested/demo.service"} {
 		t.Run(unit, func(t *testing.T) {
