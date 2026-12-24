@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -51,15 +52,17 @@ type owner struct {
 }
 
 type process struct {
-	pid   int
-	exe   string // base name only; the path stays on the node
-	owner owner
+	pid    int
+	exe    string // base name only; the path stays on the node
+	owner  owner
+	v2Path string // host-local only; empty on the v1 hierarchy
 }
 
 // listenSet is what one owner has bound.
 type listenSet struct {
 	Ports     []string `json:"ports"`
 	HighUDP   []string `json:"udp_high,omitempty"`
+	Published []string `json:"published,omitzero"`
 	Truncated bool     `json:"truncated,omitempty"`
 }
 
@@ -74,7 +77,8 @@ type hostView struct {
 	// disputed are the sockets that processes of more than one owner hold,
 	// or a process nobody here knows. Only the certificates need it: what
 	// answers at such an address cannot be credited to one service.
-	disputed map[socket]bool
+	disputed    map[socket]bool
+	connections []localConnection
 }
 
 type socket struct {
@@ -90,6 +94,7 @@ type Roster struct {
 	Docker    DockerFetcher
 	DockerDir string // default /var/lib/docker/containers
 
+	connUntil map[localConnection]time.Time
 	udpSince  map[string]time.Time
 	lastPIDs  map[int]string       // executable by pid, one scan ago
 	hadDocker bool                 // a daemon with its data elsewhere
@@ -168,7 +173,11 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		o, ok := v.byPID[e.PID]
 		// Published container ports belong to the container, and the Docker API
 		// reports them there.
-		if !ok || e.Process == "docker-proxy" {
+		if e.Process == "docker-proxy" {
+			holders[s] = owner{kind: ownerContainer} // resolved by published port
+			continue
+		}
+		if !ok {
 			continue
 		}
 		if e.Proto != "udp" || e.Port < low || e.Port > high {
@@ -186,7 +195,96 @@ func (r *Roster) look(ctx context.Context, at time.Time, cache *CommandCache) (*
 		}
 	}
 	r.udpSince = held
+	// Filter before the runner's 1 MiB limit. Older ss versions may not
+	// understand the filter; the parser still checks both addresses.
+	established, err := cache.Run(ctx, ss, "-tnpH", "state", "established", "dst", "127.0.0.0/8", "or", "dst", "[::1]")
+	if err != nil {
+		established, err = cache.Run(ctx, ss, "-tnpH", "state", "established")
+	}
+	if err == nil {
+		v.readConnections(established, holders)
+	}
+	// Keep recent observations through brief gaps without extending their
+	// expiry on a missed scan. Current observations take priority at the cap.
+	until := make(map[localConnection]time.Time, len(v.connections))
+	for _, c := range v.connections {
+		until[c] = at.Add(rosterTTL)
+	}
+	for c, end := range r.connUntil {
+		if len(until) == maxLinks {
+			break
+		}
+		if _, current := until[c]; !current && at.Before(end) && end.Sub(at) <= rosterTTL {
+			until[c] = end
+			v.connections = append(v.connections, c)
+		}
+	}
+	r.connUntil = until
 	return v, nil
+}
+
+type localConnection struct {
+	client, server owner
+	port           int
+}
+
+// With both protocol and state selected, ss normally starts at Recv-Q.
+// Keep no peer information for a connection that leaves the host.
+func (v *hostView) readConnections(raw []byte, holders map[socket]owner) {
+	seen := map[localConnection]bool{}
+	for line := range bytes.Lines(raw) {
+		var local, peer netip.AddrPort
+		for field := range bytes.FieldsSeq(line) {
+			if bytes.IndexByte(field, ':') < 0 {
+				continue
+			}
+			addr, err := netip.ParseAddrPort(string(field))
+			if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 {
+				break
+			}
+			if local.IsValid() {
+				peer = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+				break
+			}
+			local = addr
+		}
+		if !peer.IsValid() {
+			continue
+		}
+		// The accepted half points back to an ephemeral port, not a listener.
+		wildcard := "0.0.0.0"
+		if peer.Addr().Is6() {
+			wildcard = "::"
+		}
+		var server owner
+		var listening bool
+		for _, addr := range []string{peer.Addr().String(), wildcard, "*"} {
+			s := socket{"tcp", addr, int(peer.Port())}
+			if v.disputed[s] {
+				break
+			}
+			if server, listening = holders[s]; listening {
+				break
+			}
+		}
+		if !listening {
+			continue
+		}
+		m := ssUsersRe.FindSubmatch(line)
+		if m == nil {
+			continue
+		}
+		pid, _ := strconv.Atoi(string(m[2]))
+		client, known := v.byPID[pid]
+		c := localConnection{client, server, int(peer.Port())}
+		if known && client != server && !seen[c] {
+			seen[c] = true
+			v.connections = append(v.connections, c)
+			if len(v.connections) == maxLinks {
+				return
+			}
+		}
+	}
 }
 
 // owners lists the owners of one kind in a fixed order.
@@ -309,11 +407,15 @@ func readProcesses(root string) ([]process, error) {
 		}
 		// Any bytes can be a file name, and the server takes only UTF-8.
 		exe = strings.ToValidUTF8(exe, "_")
-		o := ownerOfCgroup(cgroupPath(string(cgroup)))
+		path, v2 := cgroupPath(string(cgroup))
+		o := ownerOfCgroup(path)
+		if !v2 {
+			path = ""
+		}
 		if o.kind == ownerProcess {
 			o.name, o.uid = exe, readUID(dir)
 		}
-		out = append(out, process{pid: pid, exe: exe, owner: o})
+		out = append(out, process{pid: pid, exe: exe, owner: o, v2Path: path})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
 	return out, nil
@@ -321,17 +423,17 @@ func readProcesses(root string) ([]process, error) {
 
 // cgroupPath picks the v2 line of /proc/<pid>/cgroup, or systemd's own v1
 // hierarchy on a host that still mounts one.
-func cgroupPath(raw string) string {
+func cgroupPath(raw string) (path string, v2 bool) {
 	v1 := ""
 	for _, line := range strings.Split(raw, "\n") {
 		if path, ok := strings.CutPrefix(line, "0::"); ok && path != "/" {
-			return path
+			return path, true
 		}
 		if _, path, ok := strings.Cut(line, ":name=systemd:"); ok {
 			v1 = path
 		}
 	}
-	return v1
+	return v1, false
 }
 
 var containerCgroupRe = regexp.MustCompile(`(?:docker[-/]|libpod-|cri-containerd-|crio-)([0-9a-f]{64})`)

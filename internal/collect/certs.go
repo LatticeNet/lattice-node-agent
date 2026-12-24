@@ -204,7 +204,10 @@ func (c *CertCollector) Collect(ctx context.Context, nodeID string, at time.Time
 	for i, s := range served[:min(len(served), maxLinks)] {
 		// One service may serve one certificate on several ports; the server
 		// tells such links apart by their number.
-		out.Edges = append(out.Edges, model.GraphEdge{From: s.service, To: ids[s.lineage], Rel: "secured_by", Seq: i + 1, Attrs: s.attrs()})
+		attrs := s.attrs()
+		attrs["at"] = pass.at.UTC().Format(time.RFC3339)
+		attrs["within_s"] = strconv.Itoa(pass.withinSec)
+		out.Edges = append(out.Edges, model.GraphEdge{From: s.service, To: ids[s.lineage], Rel: "secured_by", Seq: i + 1, Attrs: attrs})
 	}
 	return out, nil
 }
@@ -253,7 +256,7 @@ func (c *CertCollector) look(ctx context.Context, plan passPlan, at time.Time) *
 	c.mu.Lock()
 	due := c.pass == nil
 	if !due {
-		age := at.Sub(c.pass.at) // negative after the clock was set back
+		age := at.Sub(c.pass.started) // negative after the clock was set back
 		due = age < 0 || age >= handshakeEvery || (c.pass.key != plan.key && age >= passGap)
 	}
 	if due && c.running == nil {

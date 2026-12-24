@@ -1,9 +1,11 @@
 package collect
 
 import (
+	"bytes"
 	"context"
-	"fmt"
-	"regexp"
+	"encoding/json"
+	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,270 +25,180 @@ type ProxyEdge struct {
 	Proto      string `json:"proto,omitempty"` // http | tcp | udp
 }
 
-var (
-	nginxServerBlockRe    = regexp.MustCompile(`(?i)^server\s*\{`)
-	nginxUpstreamStartRe  = regexp.MustCompile(`(?i)\bupstream\s+([^\s{;]+)\s*\{`)
-	nginxUpstreamServerRe = regexp.MustCompile(`(?i)\bserver\s+([^;\s]+)`)
-	nginxServerNameRe     = regexp.MustCompile(`(?i)\bserver_name\s+([^;]+);`)
-	nginxListenRe         = regexp.MustCompile(`(?i)\blisten\s+([^;]+);`)
-	nginxProxyPassRe      = regexp.MustCompile(`(?i)\b(?:proxy_pass|grpc_pass)\s+(https?|grpcs?)://([^/;\s]+)`)
-	realmListenRe         = regexp.MustCompile(`(?i)\blisten\s*=\s*"([^"]+)"`)
-	realmRemoteRe         = regexp.MustCompile(`(?i)\bremote\s*=\s*"([^"]+)"`)
+const (
+	// maxLinks and maxServices together stay inside the server's 1024 edges.
+	maxLinks            = 500
+	maxForwardRules     = 200
+	maxParsedRules      = maxLinks + maxForwardRules
+	maxFrontConfigBytes = 1 << 20
 )
 
-type nginxUpstreamTarget struct {
-	Host string
-	Port int
+// Bound the cross-product while parsing, before a large site can allocate
+// more rules than the batch can carry.
+type proxyRules struct {
+	edges []ProxyEdge
+	seen  map[ProxyEdge]bool
 }
 
-// parseNginxUpstreams extracts named `upstream <name> { server <host:port>; ... }`
-// blocks (single-line or multi-line) into out, ignoring unix sockets and weights.
-func parseNginxUpstreams(raw []byte, out map[string][]nginxUpstreamTarget) {
-	lines := strings.Split(string(raw), "\n")
-	var (
-		braceDepth    int
-		upstreamName  string
-		upstreamDepth = -1
-		seen          = map[string]struct{}{}
-	)
-	for name, list := range out {
-		for _, t := range list {
-			seen[fmt.Sprintf("%s|%s|%d", name, t.Host, t.Port)] = struct{}{}
-		}
+func (r *proxyRules) add(e ProxyEdge) {
+	if len(r.edges) >= maxParsedRules || r.seen[e] {
+		return
 	}
-
-	for _, rawLine := range lines {
-		line := rawLine
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		scanSeg := ""
-		if upstreamName == "" {
-			if loc := nginxUpstreamStartRe.FindStringSubmatchIndex(trimmed); len(loc) == 4 {
-				upstreamName = trimmed[loc[2]:loc[3]]
-				upstreamDepth = braceDepth + 1
-				scanSeg = trimmed[loc[1]:]
-			}
-		} else {
-			scanSeg = trimmed
-		}
-		if upstreamName != "" && scanSeg != "" {
-			for _, m := range nginxUpstreamServerRe.FindAllStringSubmatch(scanSeg, -1) {
-				targetRaw := strings.TrimSpace(m[1])
-				if targetRaw == "" || strings.HasPrefix(strings.ToLower(targetRaw), "unix:") {
-					continue
-				}
-				host, port, ok := splitHostPortDefault(targetRaw, 80)
-				if !ok || port <= 0 {
-					continue
-				}
-				key := fmt.Sprintf("%s|%s|%d", upstreamName, host, port)
-				if _, dup := seen[key]; dup {
-					continue
-				}
-				seen[key] = struct{}{}
-				out[upstreamName] = append(out[upstreamName], nginxUpstreamTarget{Host: host, Port: port})
-			}
-		}
-		braceDepth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
-		if braceDepth < 0 {
-			braceDepth = 0
-		}
-		if upstreamDepth >= 0 && braceDepth < upstreamDepth {
-			upstreamName = ""
-			upstreamDepth = -1
-		}
+	if r.seen == nil {
+		r.seen = make(map[ProxyEdge]bool)
 	}
+	// A short host may be a substring of a large URL or directive. Do not
+	// keep the rest of that config alive while scanning the next file.
+	e.TargetHost = strings.Clone(e.TargetHost)
+	e.ServerName = strings.Clone(e.ServerName)
+	e.SourceAddr = strings.Clone(e.SourceAddr)
+	r.seen[e] = true
+	r.edges = append(r.edges, e)
 }
 
-// ParseNginxProxyEdges extracts structural reverse-proxy forwarding edges
-// (listen port, server_name, upstream host:port) from an nginx config snippet.
-// Location paths, headers, cookies, auth directives, and raw config text are
-// intentionally omitted so secret routing paths (such as XHTTP tokens) never
-// leave the host.
-func ParseNginxProxyEdges(raw []byte) []ProxyEdge {
-	upstreams := map[string][]nginxUpstreamTarget{}
-	parseNginxUpstreams(raw, upstreams)
-	return parseNginxProxyEdgesWithUpstreams(raw, upstreams)
-}
-
-func parseNginxProxyEdgesWithUpstreams(raw []byte, upstreams map[string][]nginxUpstreamTarget) []ProxyEdge {
-	lines := strings.Split(string(raw), "\n")
-	var (
-		edges       []ProxyEdge
-		serverNames []string
-		listenPorts []string
-		braceDepth  int
-		serverDepth = -1
-	)
-	seen := map[string]struct{}{}
-
-	for _, rawLine := range lines {
-		line := rawLine
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
+func (r *proxyRules) sorted() []ProxyEdge {
+	sort.Slice(r.edges, func(i, j int) bool {
+		a, b := r.edges[i], r.edges[j]
+		if a.SourceAddr != b.SourceAddr {
+			return a.SourceAddr < b.SourceAddr
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
+		if a.ServerName != b.ServerName {
+			return a.ServerName < b.ServerName
 		}
-		if serverDepth < 0 && nginxServerBlockRe.MatchString(trimmed) {
-			serverDepth = braceDepth + 1
-			serverNames = nil
-			listenPorts = nil
+		if a.TargetHost != b.TargetHost {
+			return a.TargetHost < b.TargetHost
 		}
-		if m := nginxServerNameRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			for _, f := range strings.Fields(m[1]) {
-				if f != "_" && f != "" {
-					serverNames = append(serverNames, f)
-				}
-			}
+		if a.TargetPort != b.TargetPort {
+			return a.TargetPort < b.TargetPort
 		}
-		if m := nginxListenRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			toks := strings.Fields(m[1])
-			if len(toks) > 0 {
-				listenPorts = append(listenPorts, toks[0])
-			}
-		}
-		for _, m := range nginxProxyPassRe.FindAllStringSubmatch(trimmed, -1) {
-			if len(m) != 3 {
-				continue
-			}
-			scheme := strings.ToLower(m[1])
-			targetRaw := strings.TrimSpace(m[2])
-			defaultPort := 80
-			if scheme == "https" || scheme == "grpcs" {
-				defaultPort = 443
-			}
-			var targets []nginxUpstreamTarget
-			if resolved, ok := upstreams[targetRaw]; ok && len(resolved) > 0 {
-				targets = resolved
-			} else if host, port, ok := splitHostPortDefault(targetRaw, defaultPort); ok && port > 0 {
-				targets = []nginxUpstreamTarget{{Host: host, Port: port}}
-			}
-			sni := ""
-			if len(serverNames) > 0 {
-				sni = serverNames[0]
-			}
-			src := ""
-			if len(listenPorts) > 0 {
-				src = listenPorts[0]
-			}
-			for _, tgt := range targets {
-				edge := ProxyEdge{
-					SourceAddr: src,
-					ServerName: sni,
-					TargetHost: tgt.Host,
-					TargetPort: tgt.Port,
-					Proto:      "http",
-				}
-				key := fmt.Sprintf("%s|%s|%s|%d", edge.SourceAddr, edge.ServerName, edge.TargetHost, edge.TargetPort)
-				if _, dup := seen[key]; !dup {
-					seen[key] = struct{}{}
-					edges = append(edges, edge)
-				}
-			}
-		}
-
-		braceDepth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
-		if braceDepth < 0 {
-			braceDepth = 0
-		}
-		if serverDepth >= 0 && braceDepth < serverDepth {
-			serverDepth = -1
-			serverNames = nil
-			listenPorts = nil
-		}
-	}
-	sortProxyEdges(edges)
-	return edges
-}
-
-// ParseRealmForwardEdges parses TOML endpoint blocks (`listen = "..."`,
-// `remote = "..."`) from a realm configuration file into structural forward edges.
-func ParseRealmForwardEdges(raw []byte) []ProxyEdge {
-	lines := strings.Split(string(raw), "\n")
-	var (
-		edges      []ProxyEdge
-		lastListen string
-	)
-	for _, rawLine := range lines {
-		line := rawLine
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if m := realmListenRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			lastListen = m[1]
-		}
-		if m := realmRemoteRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			host, port, ok := splitHostPortDefault(m[1], 0)
-			if ok && port > 0 {
-				edges = append(edges, ProxyEdge{
-					SourceAddr: lastListen,
-					TargetHost: host,
-					TargetPort: port,
-					Proto:      "tcp",
-				})
-				lastListen = ""
-			}
-		}
-	}
-	sortProxyEdges(edges)
-	return edges
-}
-
-func sortProxyEdges(edges []ProxyEdge) {
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].SourceAddr != edges[j].SourceAddr {
-			return edges[i].SourceAddr < edges[j].SourceAddr
-		}
-		if edges[i].Path != edges[j].Path {
-			return edges[i].Path < edges[j].Path
-		}
-		if edges[i].TargetHost != edges[j].TargetHost {
-			return edges[i].TargetHost < edges[j].TargetHost
-		}
-		return edges[i].TargetPort < edges[j].TargetPort
+		return a.Proto < b.Proto
 	})
+	return r.edges
+}
+
+// No paths, regexp captures, variables or URL components are host names.
+func structuralHost(s string) bool {
+	if s == "" || len(s) > 256 {
+		return false
+	}
+	if strings.Contains(s, ":") {
+		a, err := netip.ParseAddr(s)
+		return err == nil && a.Zone() == ""
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._-*", c)) {
+			return false
+		}
+	}
+	return true
 }
 
 func splitHostPortDefault(raw string, defaultPort int) (string, int, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", 0, false
-	}
-	if strings.HasPrefix(raw, "[") {
-		end := strings.IndexByte(raw, ']')
-		if end <= 1 {
-			return "", 0, false
-		}
-		host := raw[1:end]
-		rest := raw[end+1:]
-		if strings.HasPrefix(rest, ":") {
-			p, err := strconv.Atoi(rest[1:])
-			if err != nil {
-				return "", 0, false
-			}
-			return host, p, true
-		}
-		return host, defaultPort, defaultPort > 0
-	}
-	if idx := strings.LastIndexByte(raw, ':'); idx > 0 {
-		p, err := strconv.Atoi(raw[idx+1:])
+	host, port := raw, defaultPort
+	if strings.Contains(raw, ":") && !(strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]")) {
+		h, p, err := net.SplitHostPort(raw)
 		if err != nil {
 			return "", 0, false
 		}
-		return raw[:idx], p, true
+		host = h
+		port, _ = strconv.Atoi(p)
+	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		host = raw[1 : len(raw)-1]
 	}
-	return raw, defaultPort, defaultPort > 0
+	return host, port, port > 0 && port <= 65535 && structuralHost(host)
+}
+
+// Only the authority is of interest. In particular, a colon in userinfo,
+// a path or a query must never be mistaken for the upstream port.
+func proxyAuthority(raw string) string {
+	at := strings.LastIndexByte(raw, '@')
+	if i := strings.IndexAny(raw, "/?#"); i >= 0 {
+		if at >= i {
+			return ""
+		} // malformed userinfo may span a delimiter
+		raw = raw[:i]
+	}
+	return raw[at+1:]
+}
+
+func listenAddress(raw string) string {
+	raw = truncateString(raw, 256)
+	if port, err := strconv.Atoi(strings.TrimPrefix(raw, ":")); err == nil && port > 0 && port <= 65535 {
+		return raw
+	}
+	if _, _, ok := splitHostPortDefault(raw, 0); ok {
+		return raw
+	}
+	return ""
+}
+
+// ParseRealmForwardEdges parses TOML endpoint blocks into structural rules.
+func ParseRealmForwardEdges(raw []byte) []ProxyEdge {
+	edges, _ := parseRealmForwardEdges(raw)
+	return edges
+}
+
+func parseRealmForwardEdges(raw []byte) ([]ProxyEdge, bool) {
+	var rules proxyRules
+	complete := true
+	var listen, remote string
+	flush := func() {
+		if listen == "" && remote == "" {
+			return
+		}
+		host, port, ok := splitHostPortDefault(remote, 0)
+		if !ok || listen == "" {
+			complete = false
+		}
+		if ok {
+			rules.add(ProxyEdge{SourceAddr: listen, TargetHost: host, TargetPort: port, Proto: "tcp"})
+		}
+		listen, remote = "", ""
+	}
+	var section string
+	for line := range bytes.Lines(raw) {
+		line, _, _ = bytes.Cut(line, []byte("#"))
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("[")) {
+			flush()
+			section = string(line)
+			if section != "[[endpoints]]" && section != "[network]" && section != "[log]" && section != "[dns]" {
+				complete = false
+			}
+			continue
+		}
+		key, value, hasEq := bytes.Cut(line, []byte("="))
+		if !hasEq {
+			complete = false
+			continue
+		}
+		field := string(bytes.TrimSpace(key))
+		if field != "listen" && field != "remote" {
+			if section == "[[endpoints]]" || field == "endpoints" {
+				complete = false
+			}
+			continue
+		}
+		value = bytes.TrimSpace(value)
+		if len(value) < 2 || (value[0] != '\'' && value[0] != '"') || value[0] != value[len(value)-1] {
+			complete = false
+			continue
+		}
+		v := string(value[1 : len(value)-1])
+		if field == "listen" {
+			listen = listenAddress(v)
+			if listen == "" || listen != v {
+				complete = false
+			}
+		} else {
+			remote = v
+		}
+	}
+	flush()
+	return rules.sorted(), complete && len(rules.edges) < maxParsedRules
 }
 
 // FrontConfigs reads the configuration of the forwarders on the host. Only
@@ -297,119 +209,190 @@ type FrontConfigs struct {
 }
 
 var (
-	nginxConfigGlobs = []string{"/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"}
-	realmConfigGlobs = []string{"/etc/realm/*.toml"}
+	nginxConfigGlobs       = []string{"/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"}
+	realmConfigGlobs       = []string{"/etc/realm/*.toml"}
+	caddyConfigGlobs       = []string{"/etc/caddy/Caddyfile", "/etc/caddy/conf.d/*"}
+	cloudflaredConfigGlobs = []string{"/etc/cloudflared/config.yml", "/etc/cloudflared/config.yaml", "/root/.cloudflared/config.yml", "/root/.cloudflared/config.yaml"}
 )
 
-// maxLinks and maxServices together stay inside the server's 1024 edges.
-const maxLinks = 500
-
-const maxFrontConfigBytes = 1 << 20
-
-// read returns the files the patterns name. They go through the same opener
-// as every file under a configuration directory, because a pattern like
-// sites-enabled/* names whatever somebody put there, a key included. A file
-// that cannot be read costs its links and nothing else.
-func (f FrontConfigs) read(files *hostFiles, globs []string) [][]byte {
-	var out [][]byte
+// Inspect one file at a time. Keep partial results on an error, but never
+// use the absence of a rule as evidence when any part of the scan was lost.
+func (f FrontConfigs) read(files *hostFiles, globs []string, inspect func([]byte) bool) (int, bool) {
+	count, complete := 0, true
 	for _, pattern := range globs {
-		names, _ := files.glob(pattern)
+		names, err := files.glob(pattern)
+		if err != nil {
+			complete = false
+		}
 		for _, name := range names {
-			if raw, err := files.read(name, maxFrontConfigBytes); err == nil {
-				out = append(out, raw)
-			}
-		}
-	}
-	return out
-}
-
-// edges links nginx and realm to the local services they forward to. A
-// forwarder that is stopped keeps its links, read from the same files, so that
-// the server can say what its being down affects.
-func (f FrontConfigs) edges(ctx context.Context, nodeID string, view *hostView, units []unitStatus, containers []containerGroup) []model.GraphEdge {
-	files := newHostFiles(ctx, f.Root, nil)
-	byPort := map[int]string{}
-	for _, o := range view.owners(ownerUnit) {
-		for _, s := range view.sockets[o] {
-			if s.proto == "tcp" && s.reachableLocally() {
-				byPort[s.port] = serviceID(nodeID, "systemd", o.name)
-			}
-		}
-	}
-	for _, g := range containers {
-		sockets := g.published()
-		for _, m := range g.members {
-			sockets = append(sockets, view.sockets[owner{kind: ownerContainer, name: m.ID}]...)
-		}
-		for _, s := range sockets {
-			if s.proto == "tcp" && s.reachableLocally() {
-				byPort[s.port] = g.id
-			}
-		}
-	}
-
-	var out []model.GraphEdge
-	seen := map[string]bool{}
-	link := func(exe, rel string, found []ProxyEdge) {
-		from := ""
-		for _, p := range view.processes {
-			if p.exe == exe && p.owner.kind == ownerUnit {
-				from = serviceID(nodeID, "systemd", p.owner.name)
-				break
-			}
-		}
-		// Without a process only the unit's name says what it would run. One
-		// started by hand outside its unit is not the unit's doing.
-		if from == "" && !view.runs(exe) {
-			for _, u := range units {
-				if u.name == exe+".service" && u.origin != "" {
-					from = serviceID(nodeID, "systemd", u.name)
-				}
-			}
-		}
-		if from == "" {
-			return
-		}
-		for _, e := range found {
-			to := byPort[e.TargetPort]
-			key := fmt.Sprintf("%s|%s|%s|%s|%d", from, to, e.SourceAddr, e.ServerName, e.TargetPort)
-			if to == "" || to == from || !isLoopbackHost(e.TargetHost) || seen[key] || len(out) == maxLinks {
+			raw, err := files.read(name, maxFrontConfigBytes)
+			if err != nil {
+				complete = false
 				continue
 			}
-			seen[key] = true
-			attrs := map[string]string{"target_port": strconv.Itoa(e.TargetPort)}
-			if e.ServerName != "" {
-				attrs["server_name"] = truncateString(e.ServerName, 256)
+			count++
+			if !inspect(raw) {
+				complete = false
 			}
-			if e.SourceAddr != "" {
-				attrs["listen"] = truncateString(e.SourceAddr, 256)
-			}
-			out = append(out, model.GraphEdge{From: from, To: to, Rel: rel, Seq: len(out) + 1, Attrs: attrs})
 		}
 	}
+	return count, complete && count > 0
+}
 
-	nginx := f.read(files, nginxConfigGlobs)
-	upstreams := map[string][]nginxUpstreamTarget{} // may be defined in another file
-	for _, raw := range nginx {
-		parseNginxUpstreams(raw, upstreams)
+type forwardRule struct {
+	Listen     string `json:"listen"`
+	ServerName string `json:"server_name"`
+	Target     string `json:"target"`
+	Proto      string `json:"proto"`
+}
+
+// A stopped front keeps its configured links. A process started by hand
+// outside its unit, on the other hand, says nothing about that unit.
+func (b *serviceBatch) front(view *hostView, exe string) *serviceRow {
+	unit := ""
+	for _, p := range view.processes {
+		if p.exe == exe && p.owner.kind == ownerUnit {
+			unit = p.owner.name
+			break
+		}
 	}
-	var nginxEdges, realmEdges []ProxyEdge
-	for _, raw := range nginx {
-		nginxEdges = append(nginxEdges, parseNginxProxyEdgesWithUpstreams(raw, upstreams)...)
+	for i := range b.services {
+		s := &b.services[i]
+		if s.spec.Supervisor != "systemd" {
+			continue
+		}
+		name := s.entity.Labels["unit"]
+		if unit != "" && unit == name || unit == "" && name == exe+".service" && s.spec.Origin != "" && !view.runs(exe) {
+			return s
+		}
 	}
-	for _, raw := range f.read(files, realmConfigGlobs) {
-		realmEdges = append(realmEdges, ParseRealmForwardEdges(raw)...)
+	return nil
+}
+
+func (f FrontConfigs) collect(ctx context.Context, b *serviceBatch, view *hostView, containers []containerGroup) {
+	files := newHostFiles(ctx, f.Root, nil)
+	byPort := map[int]string{}
+	add := func(id string, sockets []socket) {
+		for _, s := range sockets {
+			if s.proto == "tcp" && s.reachableLocally() {
+				byPort[s.port] = id
+			}
+		}
 	}
-	sortProxyEdges(nginxEdges)
-	sortProxyEdges(realmEdges)
-	link("nginx", "proxies_to", nginxEdges)
-	link("realm", "forwards_to", realmEdges)
-	return out
+	for _, o := range view.owners(ownerProcess) {
+		add(serviceID(b.out.NodeID, "process", o.uid, o.name), view.sockets[o])
+	}
+	for _, o := range view.owners(ownerUserUnit) {
+		add(serviceID(b.out.NodeID, "systemd-user", o.uid, o.name), view.sockets[o])
+	}
+	for _, o := range view.owners(ownerUnit) {
+		add(serviceID(b.out.NodeID, "systemd", o.name), view.sockets[o])
+	}
+	for _, g := range containers {
+		add(g.id, g.published())
+		for _, m := range g.members {
+			add(g.id, view.sockets[owner{kind: ownerContainer, name: m.ID}])
+		}
+	}
+	for _, front := range []struct {
+		exe, rel string
+		globs    []string
+		parse    func([]byte) ([]ProxyEdge, bool)
+	}{
+		{"nginx", "proxies_to", nginxConfigGlobs, nil},
+		{"realm", "forwards_to", realmConfigGlobs, parseRealmForwardEdges},
+		{"caddy", "proxies_to", caddyConfigGlobs, parseCaddyProxyEdges},
+		{"cloudflared", "proxies_to", cloudflaredConfigGlobs, nil},
+	} {
+		s := b.front(view, front.exe)
+		if s == nil {
+			continue
+		}
+		var tunnel string
+		firstCount, firstComplete := 0, true
+		switch front.exe {
+		case "nginx":
+			// A proxy may name an upstream defined in a later file.
+			upstreams := map[string][]nginxUpstreamTarget{}
+			firstCount, firstComplete = f.read(files, front.globs, func(raw []byte) bool { return parseNginxUpstreams(raw, upstreams) })
+			front.parse = func(raw []byte) ([]ProxyEdge, bool) { return parseNginxProxyEdgesWithUpstreams(raw, upstreams) }
+		case "cloudflared":
+			front.parse = func(raw []byte) ([]ProxyEdge, bool) {
+				edges, id, ok := parseCloudflaredEdges(raw)
+				tunnel = id
+				return edges, ok
+			}
+		}
+		var rules proxyRules
+		count, complete := f.read(files, front.globs, func(raw []byte) bool {
+			edges, ok := front.parse(raw)
+			for _, e := range edges {
+				rules.add(e)
+			}
+			return ok
+		})
+		if front.exe == "cloudflared" {
+			complete = complete && count == 1
+			if count == 1 && tunnel != "" {
+				s.entity.Labels["tunnel"] = tunnel
+			}
+		}
+		if front.exe == "nginx" {
+			complete = complete && firstComplete && firstCount == count
+		}
+		if b.linkFront(s, front.rel, rules.sorted(), byPort) && complete && len(rules.edges) < maxParsedRules {
+			s.entity.Labels["fronts"] = "whole"
+		}
+	}
+}
+
+func (b *serviceBatch) linkFront(s *serviceRow, rel string, rules []ProxyEdge, byPort map[int]string) bool {
+	complete := true
+	from := s.entity.ID
+	seen := map[ProxyEdge]bool{}
+	left := maxFactBytes - len(`{"rules":[]}`)
+	for _, e := range rules {
+		to := byPort[e.TargetPort]
+		port := strconv.Itoa(e.TargetPort)
+		if !isLoopbackHost(e.TargetHost) || to == "" || to == from {
+			if len(s.forwards) >= maxForwardRules {
+				complete = false
+				continue
+			}
+			target := e.TargetHost // empty for a front's own answer, "unix" for a socket
+			if e.TargetPort != 0 {
+				target = net.JoinHostPort(target, port)
+			}
+			rule := forwardRule{e.SourceAddr, e.ServerName, target, e.Proto}
+			raw, _ := json.Marshal(rule) // only strings
+			if len(raw)+1 <= left {
+				s.forwards = append(s.forwards, rule)
+				left -= len(raw) + 1
+			} else {
+				complete = false
+			}
+			continue
+		}
+		e.TargetHost = "" // localhost, ::1 and 127.0.0.1 give the same edge
+		if seen[e] || len(b.links) >= maxLinks {
+			continue
+		}
+		seen[e] = true
+		attrs := map[string]string{"target_port": port}
+		if e.ServerName != "" {
+			attrs["server_name"] = e.ServerName
+		}
+		if e.SourceAddr != "" {
+			attrs["listen"] = e.SourceAddr
+		}
+		b.links = append(b.links, model.GraphEdge{From: from, To: to, Rel: rel, Seq: len(b.links) + 1, Attrs: attrs})
+	}
+	return complete && len(b.links) < maxLinks && len(s.forwards) < maxForwardRules && left > 0
 }
 
 func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+	a, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || err == nil && a.IsLoopback()
 }
 
 func sanitizeEntitySegment(s string) string {

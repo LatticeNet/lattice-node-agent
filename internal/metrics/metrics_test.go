@@ -1,9 +1,33 @@
 package metrics
 
 import (
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
 )
+
+func TestParseMeminfo(t *testing.T) {
+	for _, tc := range []struct {
+		name, input              string
+		used, anonSwap, swapUsed uint64 // KiB
+	}{
+		{"150 MiB of cache and active swap", "AnonPages: 24576 kB\nShmem: 2048 kB\nCached: 153600 kB\nSwapFree: 8192 kB\nSwapCached: 1024 kB", 26624, 33792, 8192},
+		{"no anon field", "SwapFree: 16384 kB", 65536, 0, 0},
+		{"zero anon is present", "AnonPages: 0 kB\nSwapFree: 16385 kB", 0, 0, 0},
+		{"clamped totals", "AnonPages: 262144 kB\nShmem: 1024 kB\nSwapFree: 16383 kB\nSwapCached: 10 kB", 262144, 263168, 1},
+		{"available above total", "MemAvailable: 300000 kB\nSwapFree: 16384 kB", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m model.Metrics
+			parseMeminfo(strings.NewReader("MemTotal: 262144 kB\nMemAvailable: 196608 kB\nSwapTotal: 16384 kB\n"+tc.input), &m)
+			if m.MemoryTotal != 256<<20 || m.SwapTotal != 16<<20 || m.MemoryUsed != tc.used*1024 || m.MemoryAnonSwap != tc.anonSwap*1024 || m.SwapUsed != tc.swapUsed*1024 {
+				t.Fatalf("unexpected memory metrics: %+v", m)
+			}
+		})
+	}
+}
 
 func TestCPUBusy(t *testing.T) {
 	cases := []struct {

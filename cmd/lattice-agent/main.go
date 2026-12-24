@@ -27,11 +27,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/LatticeNet/lattice-node-agent/internal/beacon"
-	"github.com/LatticeNet/lattice-node-agent/internal/collect"
 	"github.com/LatticeNet/lattice-node-agent/internal/cpclient"
 	"github.com/LatticeNet/lattice-node-agent/internal/guardreality"
 	"github.com/LatticeNet/lattice-node-agent/internal/hostfacts"
@@ -365,7 +365,7 @@ func main() {
 	flag.BoolVar(&printGuardManagedSHA, "guard-managed-sha", false, "print the canonical SHA-256 of the managed lattice_guard nft table and exit")
 	flag.BoolVar(&printFacts, "print-facts", false, "run the read-only host fact collectors once, print JSON batches to stdout, and exit")
 	flag.BoolVar(&cfg.ReportFacts, "report-facts", reportFactsDefault(runtime.GOOS), "report services, containers and socket health to /api/agent/facts (on by default on Linux)")
-	flag.StringVar(&cfg.DisableCollectors, "disable-collectors", os.Getenv("LATTICE_DISABLE_COLLECTORS"), "comma-separated collector names to disable (node veto; e.g. containers,units,sockmem,kernelnet,certs)")
+	flag.StringVar(&cfg.DisableCollectors, "disable-collectors", os.Getenv("LATTICE_DISABLE_COLLECTORS"), "comma-separated collector names to disable (node veto; e.g. containers,units,sockmem,kernelnet,certs,usage)")
 	flag.StringVar(&cfg.CertTargets, "cert-targets", os.Getenv("LATTICE_CERT_TARGETS"), "comma-separated TLS endpoints to watch besides the certificates found on this host (host:port@sni)")
 	flag.Parse()
 	if printVersion {
@@ -606,6 +606,16 @@ func main() {
 	sbCaps := newSingBoxCapsProbe()
 	sbCaps.refresh(&cfg)
 	beat.setConfig(cfg)
+	// Start before hello: the node may boot during a control-plane outage.
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	var planeOnline atomic.Bool
+	if cfg.ReportFacts {
+		go runFactLoop(runCtx, beat.config, planeOnline.Load, stateDir)
+	}
+	if sampler := buildUsageSampler(cfg); sampler != nil {
+		go runUsageLoop(runCtx, beat.config, sampler)
+	}
 	helloFrozen := cfg.frozen() // what the last hello said
 	// KI-12: a control plane that is down at boot no longer kills the agent.
 	// Hello rotates across the primary and the fallbacks with a jittered
@@ -639,8 +649,7 @@ func main() {
 		}
 	}
 	beat.setConfig(cfg)
-	runCtx, cancelRun := context.WithCancel(context.Background())
-	defer cancelRun()
+	planeOnline.Store(controlPlaneAnswered(err))
 	log.Printf("lattice-agent connected node=%s server=%s report_guard_reality=%v allow_exec=%v allow_root_exec=%v task_cgroup=%v task_work_root=%v allow_terminal=%v terminal_transport=%s debug=%v level=%s", cfg.NodeID, cfg.Server, cfg.ReportGuardReality, cfg.AllowExec, cfg.AllowRoot, cfg.taskCgroupConfig().Root != "", strings.TrimSpace(cfg.TaskWorkRoot) != "", cfg.AllowTerminal, cfg.TerminalTransport, cfg.Debug, cfg.Level)
 	if cfg.SSHAlerts {
 		// The heartbeat holds the latest config, so a login is reported to
@@ -686,10 +695,6 @@ func main() {
 	beat.start(runCtx)
 	logTailers := newLogTailManager(cfg)
 	statsDiscovery := newSingBoxStatsDiscovery()
-	var factSched *collect.Scheduler
-	if cfg.ReportFacts {
-		factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, false)
-	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 	// From here on SIGTERM (systemd stop) and Ctrl-C end the loop in order, so
@@ -727,8 +732,7 @@ func main() {
 	// endpointChanged hands a new server or node ID to the parts that hold
 	// their own copy of the config, and re-sends hello to a server the agent
 	// has just moved to. The trace pipeline captured both at start, so it
-	// is stopped and the next reconcile starts it against the new endpoint;
-	// the fact scheduler stamps batches with the node ID, so it is rebuilt.
+	// is stopped and the next reconcile starts it against the new endpoint.
 	endpointChanged := func(prevServer, prevNodeID string) {
 		if cfg.Server == prevServer && cfg.NodeID == prevNodeID {
 			return
@@ -738,9 +742,6 @@ func main() {
 			terminals.setConfig(cfg)
 		}
 		traceCollector.resetEndpoint(cfg)
-		if factSched != nil && cfg.NodeID != prevNodeID {
-			factSched = buildFactScheduler(runCtx, cfg.NodeID, cfg.DisableCollectors, cfg.CertTargets, false)
-		}
 		if cfg.Server != prevServer {
 			if err := health.run(stepHello, func() error { return sendHello(cfg) }); err != nil {
 				log.Printf("hello to %s failed: %v", cfg.Server, err)
@@ -792,6 +793,7 @@ func main() {
 		nextServer, extraWait := cfg.planes.afterCycle(configErr, time.Now(), selfcheckControlPlane)
 		cfg.Server = nextServer
 		endpointChanged(prevServer, prevNodeID)
+		planeOnline.Store(controlPlaneAnswered(configErr))
 		if !controlPlaneAnswered(configErr) {
 			health.cycleEnd()
 			if !backoffWait(extraWait) || !wait() {
@@ -878,11 +880,6 @@ func main() {
 			}
 			return err
 		})
-		if factSched != nil {
-			factCtx, cancelFacts := context.WithTimeout(context.Background(), factReportTimeout)
-			_ = reportHostFacts(factCtx, cfg, factSched)
-			cancelFacts()
-		}
 		health.cycleEnd()
 		if !wait() {
 			break

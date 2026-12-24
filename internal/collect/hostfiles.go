@@ -75,7 +75,9 @@ func (f *hostFiles) open(path string, limit int64) (io.ReadCloser, error) {
 		}
 		return err
 	}
-	if keyName(filepath.Base(resolved)) {
+	// Procfs reports cmdline and environ as regular files of zero bytes.
+	// A symlink under a configuration glob must not make them readable.
+	if strings.HasPrefix(resolved, "/proc/") || strings.HasPrefix(strings.TrimPrefix(resolved, f.root), "/proc/") || keyName(filepath.Base(resolved)) {
 		return nil, fmt.Errorf("open %s: %w", path, errUnfit)
 	}
 	if err := fits(os.Lstat(resolved)); err != nil {
@@ -114,6 +116,10 @@ func (f *hostFiles) read(path string, limit int64) ([]byte, error) {
 // directory that is not there has no names. Anything else in its place is a
 // failure, and is not opened: a pipe would wait for a writer.
 func (f *hostFiles) names(dir string) ([]fs.DirEntry, error) {
+	return f.list(dir, maxDirEntries)
+}
+
+func (f *hostFiles) list(dir string, limit int) ([]fs.DirEntry, error) {
 	if err := f.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -125,13 +131,15 @@ func (f *hostFiles) names(dir string) ([]fs.DirEntry, error) {
 		return nil, err
 	}
 	defer func() { _ = d.Close() }()
-	entries, err := d.ReadDir(maxDirEntries)
+	entries, err := d.ReadDir(limit)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("list %s: %w", dir, err)
 	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	return entries, nil
 }
+
+var errGlobCut = errors.New("configuration listing truncated")
 
 // glob lists the files a pattern names. Only the last element may hold a
 // wildcard, which keeps the listing to one directory.
@@ -141,17 +149,30 @@ func (f *hostFiles) glob(pattern string) ([]string, error) {
 	case strings.ContainsAny(dir, `*?[\`):
 		return nil, nil
 	case !strings.ContainsAny(base, `*?[\`):
+		// Missing optional files are normal. A broken link or a file lost
+		// after listing, on the other hand, makes the scan incomplete.
+		if _, err := os.Lstat(filepath.Join(f.root, pattern)); errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
 		return []string{pattern}, nil
 	}
-	entries, err := f.names(dir)
+	entries, err := f.list(dir, maxDirEntries+1)
 	if err != nil {
 		return nil, err
 	}
+	if len(entries) > maxDirEntries {
+		entries, err = entries[:maxDirEntries], errGlobCut
+	}
 	var out []string
 	for _, e := range entries {
-		if ok, _ := filepath.Match(base, e.Name()); ok && !e.IsDir() && len(out) < maxGlobMatches {
+		if ok, _ := filepath.Match(base, e.Name()); ok && !e.IsDir() {
+			if len(out) == maxGlobMatches {
+				return out, errGlobCut
+			}
 			out = append(out, filepath.Join(dir, e.Name()))
 		}
 	}
-	return out, nil
+	return out, err
 }

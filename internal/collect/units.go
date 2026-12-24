@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ const (
 	// maxListenBytes is what all service.listen facts of a batch may take of
 	// the 2 MiB the server accepts. The largest batch seen is 0.1 MB.
 	maxListenBytes = 1 << 20
+	maxFactBytes   = 16 << 10
 
 	unitProperties = "Id,LoadState,ActiveState,SubState,Result,UnitFileState,NRestarts,FragmentPath,MainPID,ActiveEnterTimestamp,Type"
 )
@@ -52,7 +54,7 @@ type unitStatus struct {
 	restarts, mainPID          int
 }
 
-// serviceSpec, serviceState and listenSet are the three facts of a service.
+// serviceSpec, serviceState and listenSet are common to every service.
 type serviceSpec struct {
 	Supervisor string `json:"supervisor"`
 	Origin     string `json:"origin,omitempty"`
@@ -145,7 +147,9 @@ func (c *UnitsCollector) Collect(ctx context.Context, nodeID string, at time.Tim
 
 	// Docker being unreadable costs the links into containers, not the units.
 	containers, _ := c.Roster.containers(ctx, cache, view)
-	b.links = c.Fronts.edges(ctx, nodeID, view, c.units, groupContainers(nodeID, containers))
+	groups := groupContainers(nodeID, containers)
+	c.Fronts.collect(ctx, b, view, groups)
+	b.addConnections(view, groups)
 	return b.batch()
 }
 
@@ -294,10 +298,11 @@ type serviceBatch struct {
 }
 
 type serviceRow struct {
-	entity model.GraphEntity
-	spec   serviceSpec
-	state  serviceState
-	listen listenSet
+	entity   model.GraphEntity
+	spec     serviceSpec
+	state    serviceState
+	listen   listenSet
+	forwards []forwardRule
 }
 
 func newServiceBatch(nodeID, collector string, at time.Time) *serviceBatch {
@@ -335,7 +340,7 @@ func (b *serviceBatch) batch() (model.FactBatch, error) {
 	for _, s := range b.services {
 		id := s.entity.ID
 		kept[id] = true
-		for _, p := range slices.Concat(s.listen.Ports, s.listen.HighUDP) {
+		for _, p := range slices.Concat(s.listen.Ports, s.listen.HighUDP, s.listen.Published) {
 			listenBytes += len(p) + 3
 		}
 		if listenBytes > maxListenBytes {
@@ -343,11 +348,22 @@ func (b *serviceBatch) batch() (model.FactBatch, error) {
 		}
 		b.out.Entities = append(b.out.Entities, s.entity)
 		b.out.Edges = append(b.out.Edges, model.GraphEdge{From: id, To: "node:" + b.out.NodeID, Rel: "runs_on"})
-		for _, f := range []struct {
+		type fact struct {
 			key   string
 			value any
-		}{{"service.spec", s.spec}, {"service.state", s.state}, {"service.listen", s.listen}} {
+		}
+		facts := []fact{{"service.spec", s.spec}, {"service.state", s.state}, {"service.listen", s.listen}}
+		if len(s.forwards) > 0 {
+			facts = append(facts, fact{"service.forwards", struct {
+				Rules []forwardRule `json:"rules"`
+			}{s.forwards}})
+		}
+		for _, f := range facts {
 			raw, err := json.Marshal(f.value)
+			if f.key == "service.listen" && len(raw) > maxFactBytes {
+				s.listen.Published, s.listen.Truncated = nil, true
+				raw, err = json.Marshal(s.listen)
+			}
 			if err != nil {
 				return model.FactBatch{}, fmt.Errorf("encode %s of %s: %w", f.key, id, err)
 			}
@@ -360,4 +376,63 @@ func (b *serviceBatch) batch() (model.FactBatch, error) {
 		}
 	}
 	return b.out, nil
+}
+
+// Each collector reports the connections its own services opened. Resolve
+// containers here, after Docker has identified the replicas of each service.
+func (b *serviceBatch) addConnections(view *hostView, groups []containerGroup) {
+	if len(view.connections) == 0 || len(b.links) >= maxLinks {
+		return
+	}
+	containers := map[string]string{}
+	published := map[int]string{}
+	for _, g := range groups {
+		for _, m := range g.members {
+			containers[m.ID] = g.id
+		}
+		for _, s := range g.published() {
+			if s.proto == "tcp" && s.reachableLocally() {
+				published[s.port] = g.id
+			}
+		}
+	}
+	id := func(o owner, port int) string {
+		switch o.kind {
+		case ownerContainer:
+			if o.name == "" {
+				return published[port]
+			}
+			if group := containers[o.name]; group != "" {
+				return group
+			}
+			return serviceID(b.out.NodeID, "container", truncateString(o.name, 12))
+		case ownerUnit:
+			return serviceID(b.out.NodeID, "systemd", o.name)
+		case ownerUserUnit:
+			return serviceID(b.out.NodeID, "systemd-user", o.uid, o.name)
+		case ownerProcess:
+			return serviceID(b.out.NodeID, "process", o.uid, o.name)
+		}
+		return ""
+	}
+	type link struct {
+		from, to string
+		port     int
+	}
+	seen := map[link]bool{}
+	for _, c := range view.connections {
+		if (c.client.kind == ownerContainer) != (b.out.Collector == "containers") {
+			continue
+		}
+		from, to := id(c.client, 0), id(c.server, c.port)
+		if from != "" && to != "" && from != to {
+			seen[link{from, to, c.port}] = true
+		}
+	}
+	links := slices.SortedFunc(maps.Keys(seen), func(a, b link) int {
+		return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(a.to, b.to), cmp.Compare(a.port, b.port))
+	})
+	for _, l := range links[:min(len(links), maxLinks-len(b.links))] {
+		b.links = append(b.links, model.GraphEdge{From: l.from, To: l.to, Rel: "connects_to", Seq: len(b.links) + 1, Attrs: map[string]string{"target_port": strconv.Itoa(l.port)}})
+	}
 }

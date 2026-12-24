@@ -120,7 +120,7 @@ func TestTheOpenerReadsRegularPublicFilesOnly(t *testing.T) {
 		write(fmt.Sprintf("/etc/many/%04d.conf", i), "x")
 	}
 	write("/etc/many/sub/deep.conf", "x")
-	if got, err := files.glob("/etc/many/*.conf"); err != nil || len(got) != maxGlobMatches || got[0] != "/etc/many/0000.conf" {
+	if got, err := files.glob("/etc/many/*.conf"); !errors.Is(err, errGlobCut) || len(got) != maxGlobMatches || got[0] != "/etc/many/0000.conf" {
 		t.Errorf("%d matches, first %v, err %v", len(got), got[:min(len(got), 1)], err)
 	}
 	if got, _ := files.glob("/etc/*/deep.conf"); len(got) != 0 {
@@ -133,13 +133,18 @@ func TestFrontsDoNotReadWhateverAPatternFinds(t *testing.T) {
 	h := newHost(t)
 	h.files["/etc/nginx/sites-enabled/site"] = "server { listen 80; }\n"
 	h.files["/etc/nginx/sites-enabled/site.key"] = secretMarker
+	h.files["/proc/123/environ"] = secretMarker
 	h.sync()
+	if err := os.Symlink(filepath.Join(h.etc, "proc/123/environ"), filepath.Join(h.etc, "etc/nginx/sites-enabled/config")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("site.key", filepath.Join(h.etc, "/etc/nginx/sites-enabled/innocent")); err != nil {
 		t.Fatal(err)
 	}
 	var opened []string
 	files := newHostFiles(context.Background(), h.etc, func(path string) { opened = append(opened, filepath.Base(path)) })
-	if got := (FrontConfigs{}).read(files, nginxConfigGlobs); len(got) != 1 || fmt.Sprint(opened) != "[site]" {
-		t.Errorf("read %d files, opened %v", len(got), opened)
+	n, complete := (FrontConfigs{}).read(files, nginxConfigGlobs, func([]byte) bool { return true })
+	if complete || n != 1 || fmt.Sprint(opened) != "[site]" {
+		t.Errorf("read %d files, complete %v, opened %v", n, complete, opened)
 	}
 }
