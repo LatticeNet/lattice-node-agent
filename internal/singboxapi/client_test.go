@@ -203,7 +203,7 @@ const populatedConnections = `{
         "host": "example.com",
         "sourceIP": "10.24.0.7",
         "sourcePort": "51514",
-        "destinationIP": "93.184.216.34",
+        "destinationIP": "192.0.2.134",
         "destinationPort": "443",
         "dnsMode": "normal",
         "processPath": "/usr/bin/curl"
@@ -269,7 +269,7 @@ func TestConnectionFieldsDecode(t *testing.T) {
 	if meta.Network != "tcp" || meta.Host != "example.com" {
 		t.Errorf("Network/Host = %q/%q", meta.Network, meta.Host)
 	}
-	if meta.SourceIP != "10.24.0.7" || meta.DestinationIP != "93.184.216.34" {
+	if meta.SourceIP != "10.24.0.7" || meta.DestinationIP != "192.0.2.134" {
 		t.Errorf("SourceIP/DestinationIP = %q/%q", meta.SourceIP, meta.DestinationIP)
 	}
 	if meta.DNSMode != "normal" || meta.ProcessPath != "/usr/bin/curl" {

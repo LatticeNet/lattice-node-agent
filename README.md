@@ -250,7 +250,7 @@ Proxy usage reporting bridge (file source):
 ```sh
 lattice-agent \
   -server https://lattice.example.com \
-  -node-id gmami-jp1 \
+  -node-id gate-jp1 \
   -token '<node-token>' \
   -proxy-usage-file /run/lattice/proxy-usage.json
 ```
@@ -281,7 +281,7 @@ Proxy usage reporting bridge (loopback HTTP JSON source):
 ```sh
 lattice-agent \
   -server https://lattice.example.com \
-  -node-id gmami-jp1 \
+  -node-id gate-jp1 \
   -token '<node-token>' \
   -proxy-usage-url http://127.0.0.1:19090/stats \
   -proxy-usage-secret-file /etc/lattice/proxy-usage.secret

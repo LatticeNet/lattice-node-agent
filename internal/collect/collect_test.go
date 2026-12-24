@@ -175,7 +175,7 @@ func TestSchedulerCadenceHashSuppressionAndVeto(t *testing.T) {
 	}
 
 	sched := NewScheduler(SchedulerOptions{
-		NodeID:     "node-gomami-jp",
+		NodeID:     "node-gate-jp",
 		FullResend: 30 * time.Minute,
 		Now:        func() time.Time { return now },
 		Runner:     runner,

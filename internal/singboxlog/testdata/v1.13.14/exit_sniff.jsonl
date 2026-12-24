@@ -11,9 +11,9 @@
 {"type":"debug","payload":"[2795360503 2ms] dns: lookup domain example.com"}
 {"type":"debug","payload":"[2795360503 3ms] dns: exchanged example.com NOERROR 0"}
 {"type":"debug","payload":"[2795360503 4ms] dns: exchanged example.com NOERROR 1"}
-{"type":"debug","payload":"[2795360503 4ms] dns: exchanged A example.com. 1 IN A 172.66.147.243"}
-{"type":"debug","payload":"[2795360503 4ms] dns: exchanged A example.com. 1 IN A 104.20.23.154"}
-{"type":"debug","payload":"[2795360503 4ms] dns: lookup succeed for example.com: 172.66.147.243 104.20.23.154"}
+{"type":"debug","payload":"[2795360503 4ms] dns: exchanged A example.com. 1 IN A 192.0.2.143"}
+{"type":"debug","payload":"[2795360503 4ms] dns: exchanged A example.com. 1 IN A 192.0.2.154"}
+{"type":"debug","payload":"[2795360503 4ms] dns: lookup succeed for example.com: 192.0.2.143 192.0.2.154"}
 {"type":"trace","payload":"[1506844809 7ms] connection: connection upload closed"}
 {"type":"debug","payload":"[1506844809 7ms] connection: connection download finished"}
 {"type":"trace","payload":"[2795360503 1.24s] connection: connection download closed"}

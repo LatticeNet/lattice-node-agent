@@ -29,7 +29,7 @@ func TestFetchedCanonicalNodeIDIsPersistedAndUsed(t *testing.T) {
 		queried = append(queried, r.URL.Query().Get("node_id"))
 		return testResponse(http.StatusOK, `{"canonical_node_id":"`+canonicalID+`"}`), nil
 	})}
-	cfg := agentConfig{Server: "https://lattice.example", NodeID: "[cd]-legacy", Token: "t", LogStateDir: dir}
+	cfg := agentConfig{Server: "https://lattice.example", NodeID: "[team-a]-legacy", Token: "t", LogStateDir: dir}
 	remote, err := fetchAgentConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func TestFetchedCanonicalNodeIDIsPersistedAndUsed(t *testing.T) {
 	if _, err := fetchAgentConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(queried) != 2 || queried[0] != "[cd]-legacy" || queried[1] != canonicalID {
+	if len(queried) != 2 || queried[0] != "[team-a]-legacy" || queried[1] != canonicalID {
 		t.Fatalf("config polls used node ids %v", queried)
 	}
 	info, err := os.Stat(filepath.Join(dir, canonicalNodeIDFile))
@@ -64,16 +64,16 @@ func TestFetchedCanonicalNodeIDIsPersistedAndUsed(t *testing.T) {
 		t.Fatalf("heartbeat node_id = %v", payload["node_id"])
 	}
 	// The next start loads it over the flag.
-	if got := startupNodeID("[cd]-legacy", dir); got != canonicalID {
+	if got := startupNodeID("[team-a]-legacy", dir); got != canonicalID {
 		t.Fatalf("startup node id = %q", got)
 	}
 }
 
 func TestCanonicalNodeIDRefusals(t *testing.T) {
 	dir := t.TempDir()
-	cfg := agentConfig{NodeID: "dmit-1", LogStateDir: dir}
-	for _, bad := range []string{"", "dmit-1", "has/slash", "_leading", "with space"} {
-		if adoptCanonicalNodeID(&cfg, bad) || cfg.NodeID != "dmit-1" {
+	cfg := agentConfig{NodeID: "door-1", LogStateDir: dir}
+	for _, bad := range []string{"", "door-1", "has/slash", "_leading", "with space"} {
+		if adoptCanonicalNodeID(&cfg, bad) || cfg.NodeID != "door-1" {
 			t.Fatalf("adopted %q", bad)
 		}
 	}
@@ -87,7 +87,7 @@ func TestCanonicalNodeIDRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.LogStateDir = filepath.Join(blocked, "state")
-	if adoptCanonicalNodeID(&cfg, canonicalID) || cfg.NodeID != "dmit-1" {
+	if adoptCanonicalNodeID(&cfg, canonicalID) || cfg.NodeID != "door-1" {
 		t.Fatal("adopted an id it could not persist")
 	}
 }
@@ -97,10 +97,10 @@ func TestStartupNodeIDIgnoresInvalidFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, canonicalNodeIDFile), []byte("bad/id\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := startupNodeID("dmit-1", dir); got != "dmit-1" {
+	if got := startupNodeID("door-1", dir); got != "door-1" {
 		t.Fatalf("startup node id = %q", got)
 	}
-	if got := startupNodeID("dmit-1", ""); got != "dmit-1" {
+	if got := startupNodeID("door-1", ""); got != "door-1" {
 		t.Fatalf("no state dir: %q", got)
 	}
 }
